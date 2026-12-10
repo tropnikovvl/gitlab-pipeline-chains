@@ -1,0 +1,4 @@
+[
+  { "id": "a1", "project": "group/backend", "ref": { "type": "branch", "name": "main" } },
+  { "id": "b2", "project": "group/frontend", "ref": { "type": "latest-tag" } }
+]

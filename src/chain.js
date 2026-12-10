@@ -1,0 +1,168 @@
+import { GitlabNotFoundError } from './gitlab-client.js';
+
+const MAX_DEPTH = 10;
+
+export const PIPELINE_QUERY = `
+query Pipeline($path: ID!, $iid: ID!, $after: String) {
+  project(fullPath: $path) {
+    pipeline(iid: $iid) {
+      id iid status ref sha createdAt path source
+      project { fullPath }
+      upstream { iid project { fullPath } }
+      stages { nodes { name } }
+      jobs(retried: false, first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          name status webPath kind
+          detailedStatus { detailsPath }
+          stage { name }
+          downstreamPipeline { iid project { fullPath } }
+        }
+      }
+    }
+  }
+}`;
+
+const lower = (s) => (s ? String(s).toLowerCase() : 'unknown');
+const toRef = (p) => (p?.project?.fullPath ? { project: p.project.fullPath, iid: String(p.iid) } : null);
+// Bridge jobs have no webPath; their details path points at the downstream pipeline.
+const jobPath = (j) => j.webPath ?? j.detailedStatus?.detailsPath ?? null;
+const keyOf = (ref) => `${ref.project}#${ref.iid}`;
+
+function stub(reason, label, status = 'unknown', children = []) {
+  return { kind: 'stub', reason, label, status, children };
+}
+
+export function normalizePipeline(raw, baseUrl) {
+  const stages = raw.stages.nodes.map((s) => ({ name: s.name, jobs: [] }));
+  const byStage = new Map(stages.map((s) => [s.name, s]));
+  const seen = new Set();
+  const triggers = [];
+
+  for (const j of raw.jobs.nodes) {
+    const stageName = j.stage?.name ?? '';
+    const dedupeKey = `${stageName}\u0000${j.name}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    let stage = byStage.get(stageName);
+    if (!stage) {
+      stage = { name: stageName, jobs: [] };
+      stages.push(stage);
+      byStage.set(stageName, stage);
+    }
+    const isTrigger = j.kind === 'BRIDGE';
+    stage.jobs.push({
+      name: j.name,
+      status: lower(j.status),
+      webUrl: jobPath(j) ? baseUrl + jobPath(j) : null,
+      isTrigger,
+      childIndex: null,
+    });
+    if (isTrigger) {
+      triggers.push({
+        jobIndexPath: [stages.indexOf(stage), stage.jobs.length - 1],
+        downstream: toRef(j.downstreamPipeline),
+        status: lower(j.status),
+        name: j.name,
+      });
+    }
+  }
+
+  return {
+    node: {
+      kind: 'pipeline',
+      id: raw.id,
+      iid: String(raw.iid),
+      project: raw.project.fullPath,
+      ref: raw.ref,
+      sha: raw.sha,
+      status: lower(raw.status),
+      createdAt: raw.createdAt,
+      webUrl: baseUrl + raw.path,
+      source: raw.source,
+      stages,
+      children: [],
+    },
+    upstream: toRef(raw.upstream),
+    triggers,
+  };
+}
+
+async function fetchRaw(client, ref) {
+  const data = await client.graphql(PIPELINE_QUERY, { path: ref.project, iid: ref.iid });
+  const raw = data?.project?.pipeline;
+  if (!raw) return null;
+  let jobs = raw.jobs;
+  const nodes = [...jobs.nodes];
+  while (jobs.pageInfo?.hasNextPage) {
+    const next = await client.graphql(PIPELINE_QUERY, { path: ref.project, iid: ref.iid, after: jobs.pageInfo.endCursor });
+    jobs = next?.project?.pipeline?.jobs;
+    if (!jobs) break;
+    nodes.push(...jobs.nodes);
+  }
+  return { ...raw, jobs: { ...raw.jobs, nodes } };
+}
+
+export async function buildChain(client, start, baseUrl) {
+  const cache = new Map();
+  const load = async (ref) => {
+    const k = keyOf(ref);
+    if (!cache.has(k)) cache.set(k, await fetchRaw(client, ref));
+    return cache.get(k);
+  };
+
+  const startRaw = await load(start);
+  if (!startRaw) throw new GitlabNotFoundError(`Pipeline ${start.project} #${start.iid} not found`);
+
+  // Walk up to the root.
+  let rootRaw = startRaw;
+  let upstreamUnreadable = false;
+  const upSeen = new Set([startRaw.id]);
+  for (let i = 0; i < MAX_DEPTH; i += 1) {
+    const up = toRef(rootRaw.upstream);
+    if (!up) break;
+    const upRaw = await load(up);
+    if (!upRaw) {
+      upstreamUnreadable = true;
+      break;
+    }
+    if (upSeen.has(upRaw.id)) break;
+    upSeen.add(upRaw.id);
+    rootRaw = upRaw;
+  }
+
+  // Walk down from the root.
+  const visited = new Set();
+  const expand = async (raw, depth) => {
+    visited.add(raw.id);
+    const { node, triggers } = normalizePipeline(raw, baseUrl);
+    for (const t of triggers) {
+      let child;
+      if (!t.downstream) {
+        child = t.status === 'success'
+          ? stub('no-access', 'No access to the triggered pipeline', t.status)
+          : stub('not-created', t.name, t.status);
+      } else if (depth + 1 > MAX_DEPTH) {
+        child = stub('depth-limit', t.name, t.status);
+      } else {
+        const childRaw = await load(t.downstream);
+        if (!childRaw) child = stub('no-access', 'No access to the triggered pipeline', t.status);
+        else if (visited.has(childRaw.id)) child = stub('depth-limit', t.name, t.status);
+        else child = await expand(childRaw, depth + 1);
+      }
+      const [si, ji] = t.jobIndexPath;
+      node.stages[si].jobs[ji].childIndex = node.children.length;
+      node.children.push(child);
+    }
+    return node;
+  };
+
+  let root = await expand(rootRaw, 0);
+  const viaTriggerToken = rootRaw.source === 'trigger';
+  const hiddenUpstream = ['pipeline', 'parent_pipeline'].includes(rootRaw.source) && !toRef(rootRaw.upstream);
+  if (hiddenUpstream || upstreamUnreadable) {
+    root = stub('upstream-hidden', 'Upstream pipeline is hidden from the token', 'unknown', [root]);
+  }
+  return { root, viaTriggerToken };
+}

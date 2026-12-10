@@ -1,0 +1,252 @@
+import { layoutChain, summarizeChain, pipelineNumber } from './layout.js';
+
+const POLL_MS = 30_000;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') node.className = v;
+    else if (k === 'style') Object.assign(node.style, v);
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+const ICONS = {
+  success: '✓', failed: '✗', running: '◐', pending: '◐',
+  canceled: '⊘', skipped: '○', manual: '▶', created: '○', scheduled: '◷',
+};
+const icon = (status) => ICONS[status] ?? '○';
+const statusClass = (status) =>
+  ['success', 'failed', 'running', 'pending'].includes(status) ? `st-${status}` : 'st-other';
+
+function timeAgo(iso) {
+  const min = Math.round((Date.now() - Date.parse(iso)) / 60_000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.round(h / 24)} d ago`;
+}
+
+const isCollapsed = (id) => localStorage.getItem(`collapsed:${id}`) === '1';
+function setCollapsed(id, value) {
+  if (value) localStorage.setItem(`collapsed:${id}`, '1');
+  else localStorage.removeItem(`collapsed:${id}`);
+}
+
+function refLabel(watch) {
+  return watch.ref.type === 'branch' ? watch.ref.name : 'latest tag';
+}
+
+function firstPipeline(node) {
+  if (node.kind === 'pipeline') return node;
+  for (const c of node.children) {
+    const p = firstPipeline(c);
+    if (p) return p;
+  }
+  return null;
+}
+
+// ---------- graph ----------
+
+function renderPipelineNode(node) {
+  const head = el('div', { class: 'node-head' },
+    el('a', { class: `repo ${statusClass(node.status)}`, href: node.webUrl, target: '_blank', rel: 'noopener' },
+      `${icon(node.status)} ${node.project}`),
+    el('span', { class: 'meta' },
+      `#${pipelineNumber(node)} · ${node.ref} · ${String(node.sha).slice(0, 8)} · ${timeAgo(node.createdAt)}`));
+  const body = node.stages.flatMap((stage) => [
+    el('div', { class: 'stage' }, stage.name),
+    ...stage.jobs.map((job) => el(job.webUrl ? 'a' : 'span', {
+      class: `job ${statusClass(job.status)}${job.isTrigger ? ' trigger' : ''}`,
+      href: job.webUrl, target: '_blank', rel: 'noopener', title: `${job.name}: ${job.status}`,
+    }, `${icon(job.status)} ${job.name}${job.isTrigger ? ' ⇢' : ''}`)),
+  ]);
+  return [head, ...body];
+}
+
+const STUB_TEXT = {
+  'not-created': (n) => `not started (${n.status})`,
+  'no-access': () => 'the token cannot see this project',
+  'upstream-hidden': () => 'linked, but hidden from the token',
+  'depth-limit': () => 'chain is deeper than 10 levels',
+};
+
+function renderStubNode(node) {
+  return [
+    el('span', { class: 'label' }, `${icon(node.status)} ${node.label}`),
+    el('span', { class: 'meta' }, STUB_TEXT[node.reason]?.(node) ?? ''),
+  ];
+}
+
+function renderGraph(root) {
+  const layout = layoutChain(root);
+  const inner = el('div', { class: 'graph-inner', style: { width: `${layout.width}px`, height: `${layout.height}px` } });
+
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', layout.width);
+  svg.setAttribute('height', layout.height);
+  const defs = document.createElementNS(SVG_NS, 'defs');
+  defs.innerHTML = '<marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">'
+    + '<path d="M0,0 L8,4 L0,8 z" fill="#0969da"/></marker>';
+  svg.append(defs);
+  for (const e of layout.edges) {
+    const mid = (e.x1 + e.x2) / 2;
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', `M${e.x1},${e.y1} C${mid},${e.y1} ${mid},${e.y2} ${e.x2 - 2},${e.y2}`);
+    path.setAttribute('stroke', '#0969da');
+    path.setAttribute('stroke-width', '2');
+    path.setAttribute('fill', 'none');
+    path.setAttribute('marker-end', 'url(#arrow)');
+    if (e.dashed) path.setAttribute('stroke-dasharray', '4 3');
+    svg.append(path);
+  }
+  inner.append(svg);
+
+  for (const b of layout.boxes) {
+    const isPipeline = b.node.kind === 'pipeline';
+    inner.append(el('div', {
+      class: isPipeline ? 'node' : 'node stub',
+      style: { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` },
+    }, isPipeline ? renderPipelineNode(b.node) : renderStubNode(b.node)));
+  }
+  return el('div', { class: 'graph' }, inner);
+}
+
+// ---------- lanes ----------
+
+async function removeWatch(watch) {
+  if (!confirm(`Remove ${watch.project} / ${refLabel(watch)}?`)) return;
+  await fetch(`/api/watches/${encodeURIComponent(watch.id)}`, { method: 'DELETE' });
+  setCollapsed(watch.id, false);
+  refresh();
+}
+
+function renderLane(entry) {
+  const { watch, chain, error, viaTriggerToken } = entry;
+  const collapsed = isCollapsed(watch.id);
+  const top = chain ? firstPipeline(chain) : null;
+  const summary = chain ? summarizeChain(chain) : null;
+
+  const status = top?.status ?? (error ? 'failed' : 'unknown');
+  const sumText = summary
+    ? [
+      top && watch.ref.type === 'latest-tag' ? top.ref : null,
+      `${summary.pipelines} pipelines`,
+      summary.failed ? `${summary.failed} failed` : null,
+      top ? timeAgo(top.createdAt) : null,
+    ].filter(Boolean).join(' · ')
+    : '';
+
+  const head = el('div', { class: 'lane-head' },
+    el('span', { class: `name ${statusClass(status)}` }, `${icon(status)} ${watch.project} / ${refLabel(watch)}`),
+    el('span', { class: 'muted' }, sumText),
+    viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
+    el('span', { class: 'actions' },
+      chain ? el('button', {
+        type: 'button',
+        onclick: () => { setCollapsed(watch.id, !collapsed); render(lastEntries); },
+      }, collapsed ? 'expand' : 'collapse') : null,
+      el('button', { type: 'button', onclick: () => removeWatch(watch) }, 'remove')));
+
+  let body;
+  if (error) body = el('div', { class: 'lane-error' }, error);
+  else if (collapsed) body = el('div', { class: 'lane-line' }, summary.line);
+  else body = renderGraph(chain);
+
+  return el('section', { class: 'lane' }, head, body);
+}
+
+let lastEntries = [];
+
+function render(entries) {
+  lastEntries = entries;
+  const lanes = $('lanes');
+  lanes.replaceChildren(...entries.map(renderLane));
+  if (!entries.length) {
+    lanes.append(el('p', { class: 'muted' }, 'Nothing watched yet. Click "+ add" and paste a pipeline link.'));
+  }
+}
+
+let inFlight = false;
+
+async function refresh() {
+  if (inFlight) return;
+  inFlight = true;
+  try {
+    const res = await fetch('/api/chains');
+    const body = await res.json();
+    $('offline').hidden = true;
+    const banner = $('auth-banner');
+    if (res.status === 401) {
+      banner.textContent = body.error;
+      banner.hidden = false;
+      $('lanes').replaceChildren();
+    } else if (!res.ok) {
+      banner.textContent = body.error ?? `Server error ${res.status}`;
+      banner.hidden = false;
+      $('lanes').replaceChildren();
+    } else {
+      banner.hidden = true;
+      render(body);
+    }
+    $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}`;
+  } catch {
+    $('offline').hidden = false;
+  } finally {
+    inFlight = false;
+  }
+}
+
+// ---------- add form ----------
+
+function setupForm() {
+  const form = $('add-form');
+  const mode = $('add-mode');
+  const branch = $('add-branch');
+  const errorBox = $('add-error');
+  const close = () => { form.hidden = true; form.reset(); branch.hidden = true; errorBox.hidden = true; };
+
+  $('add-open').addEventListener('click', () => { form.hidden = false; $('add-url').focus(); });
+  $('add-cancel').addEventListener('click', close);
+  mode.addEventListener('change', () => {
+    branch.hidden = mode.value !== 'branch';
+    branch.required = mode.value === 'branch';
+  });
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const body = { url: $('add-url').value };
+    if (mode.value === 'branch') body.ref = { type: 'branch', name: branch.value.trim() };
+    if (mode.value === 'latest-tag') body.ref = { type: 'latest-tag' };
+    try {
+      const res = await fetch('/api/watches', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        errorBox.textContent = (await res.json()).error;
+        errorBox.hidden = false;
+        return;
+      }
+      close();
+      refresh();
+    } catch {
+      errorBox.textContent = 'No connection to the server';
+      errorBox.hidden = false;
+    }
+  });
+}
+
+setupForm();
+refresh();
+setInterval(refresh, POLL_MS);

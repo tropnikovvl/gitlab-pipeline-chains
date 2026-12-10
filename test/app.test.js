@@ -1,0 +1,152 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../src/app.js';
+import { createTagCache } from '../src/latest-pipeline.js';
+import { GitlabError, GitlabAuthError } from '../src/gitlab-client.js';
+import { standardChain, fakeGraphqlClient } from './fixtures/pipelines.js';
+
+const PUBLIC = new URL('../public/', import.meta.url).pathname;
+
+async function start({ watches = [], rest, raw } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'app-'));
+  const watchesPath = join(dir, 'watches.json');
+  if (raw !== undefined) await writeFile(watchesPath, raw);
+  else await writeFile(watchesPath, JSON.stringify(watches));
+  const gql = fakeGraphqlClient(standardChain());
+  const client = {
+    graphql: gql.graphql,
+    rest: async (path, query) => rest(path, query),
+    restPage: async () => ({ data: [], nextPage: null }),
+  };
+  const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
+  const server = http.createServer(createApp({ config, client, tagCache: createTagCache(), publicDir: PUBLIC }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return { base, close: () => new Promise((r) => server.close(r)) };
+}
+
+const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+test('POST pipeline link on tag -> latest-tag watch', async (t) => {
+  const s = await start({ rest: () => ({ tag: true, ref: 'v1' }) });
+  t.after(s.close);
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r/-/pipelines/5' });
+  assert.equal(res.status, 201);
+  const w = await res.json();
+  assert.equal(w.project, 'g/r');
+  assert.deepEqual(w.ref, { type: 'latest-tag' });
+  assert.equal(w.id.length, 8);
+  assert.deepEqual(await (await fetch(`${s.base}/api/watches`)).json(), [w]);
+});
+
+test('POST pipeline link on branch -> branch watch', async (t) => {
+  const paths = [];
+  const s = await start({ rest: (p) => { paths.push(p); return { tag: false, ref: 'develop' }; } });
+  t.after(s.close);
+  const w = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r/-/pipelines/5' })).json();
+  assert.deepEqual(w.ref, { type: 'branch', name: 'develop' });
+  assert.equal(paths[0], '/projects/g%2Fr/pipelines/5');
+});
+
+test('POST project link -> default_branch', async (t) => {
+  const s = await start({ rest: () => ({ default_branch: 'master' }) });
+  t.after(s.close);
+  const w = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r' })).json();
+  assert.deepEqual(w.ref, { type: 'branch', name: 'master' });
+});
+
+test('POST with explicit ref skips lookup', async (t) => {
+  const s = await start({ rest: () => { throw new Error('must not call'); } });
+  t.after(s.close);
+  const w = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r', ref: { type: 'latest-tag' } })).json();
+  assert.deepEqual(w.ref, { type: 'latest-tag' });
+});
+
+test('POST bad url -> 400', async (t) => {
+  const s = await start({ rest: () => ({}) });
+  t.after(s.close);
+  const res = await post(`${s.base}/api/watches`, { url: 'https://github.com/a/b' });
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /does not point to a project/);
+});
+
+test('DELETE removes watch, unknown id -> 404', async (t) => {
+  const s = await start({ watches: [{ id: 'a1', project: 'g/r', ref: { type: 'latest-tag' } }], rest: () => [] });
+  t.after(s.close);
+  assert.equal((await fetch(`${s.base}/api/watches/a1`, { method: 'DELETE' })).status, 204);
+  assert.deepEqual(await (await fetch(`${s.base}/api/watches`)).json(), []);
+  assert.equal((await fetch(`${s.base}/api/watches/a1`, { method: 'DELETE' })).status, 404);
+});
+
+const twoWatches = [
+  { id: 'bad', project: 'g/bad', ref: { type: 'branch', name: 'main' } },
+  { id: 'ok', project: 'group/backend', ref: { type: 'branch', name: 'main' } },
+];
+
+test('GET /api/chains: one lane fails with 500, other lane ok', async (t) => {
+  const s = await start({ watches: twoWatches, rest: (p) => {
+    if (p.includes('g%2Fbad')) throw new GitlabError('GitLab responded 500', 500);
+    return [{ iid: 4812 }];
+  } });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/api/chains`);
+  assert.equal(res.status, 200);
+  const entries = await res.json();
+  assert.match(entries[0].error, /500/);
+  assert.equal(entries[0].chain, null);
+  assert.equal(entries[1].chain.project, 'group/backend');
+  assert.equal(entries[1].error, null);
+  assert.equal(entries[1].viaTriggerToken, false);
+  assert.equal(entries[1].watch.id, 'ok');
+});
+
+test('GET /api/chains: fetch rejection -> lane error, status 200', async (t) => {
+  const s = await start({ watches: [twoWatches[0]], rest: () => { throw new GitlabError('GitLab is unreachable: fetch failed', 0); } });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/api/chains`);
+  assert.equal(res.status, 200);
+  assert.match((await res.json())[0].error, /unreachable/);
+});
+
+test('GET /api/chains: no pipelines -> error "No pipelines"', async (t) => {
+  const s = await start({ watches: [twoWatches[1]], rest: () => [] });
+  t.after(s.close);
+  assert.equal((await (await fetch(`${s.base}/api/chains`)).json())[0].error, 'No pipelines');
+});
+
+test('GET /api/chains: auth error -> 401 with token message', async (t) => {
+  const s = await start({ watches: twoWatches, rest: () => { throw new GitlabAuthError(); } });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/api/chains`);
+  assert.equal(res.status, 401);
+  assert.equal((await res.json()).error, 'The token is invalid or lacks the read_api scope');
+});
+
+test('broken watches.json -> 500 JSON, server keeps serving', async (t) => {
+  const s = await start({ raw: '[{ nope', rest: () => [] });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/api/chains`);
+  assert.equal(res.status, 500);
+  assert.match((await res.json()).error, /watches\.json/);
+  assert.equal((await fetch(`${s.base}/`)).status, 200);
+});
+
+test('GET / serves index.html as text/html', async (t) => {
+  const s = await start({ rest: () => [] });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  assert.match(await res.text(), /<title>GitLab pipeline chains<\/title>/);
+});
+
+test('unknown path -> 404', async (t) => {
+  const s = await start({ rest: () => [] });
+  t.after(s.close);
+  assert.equal((await fetch(`${s.base}/../../etc/passwd`)).status, 404);
+  assert.equal((await fetch(`${s.base}/server.js`)).status, 404);
+});

@@ -1,0 +1,12 @@
+{
+  "name": "gitlab-pipeline-chains",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local web UI for GitLab pipeline trigger chains",
+  "type": "module",
+  "engines": { "node": ">=26" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}

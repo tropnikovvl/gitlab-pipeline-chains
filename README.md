@@ -1,0 +1,21 @@
+# GitLab pipeline chains
+
+A local web page that shows GitLab pipeline trigger chains across repositories, like a TeamCity build chain.
+For each watched branch or "latest tag", the page shows the latest pipeline, the pipelines it triggered, and the pipeline that triggered it.
+Each pipeline shows its jobs and their statuses. The page updates every 30 seconds. It only reads data.
+
+## Run
+
+1. Create a personal access token on gitlab.com with the scope `read_api`.
+2. Copy `.env.example` to `.env` and put the token in `GITLAB_TOKEN`.
+3. Run `npm start` (Node.js 26 or later, no dependencies).
+4. Open http://localhost:3000 and click "+ add". Paste a link to a pipeline or a project.
+
+The list of watched entries is stored in `watches.json`. You can edit this file by hand.
+
+## Limits
+
+GitLab links two pipelines only when the trigger uses the `trigger:` keyword or the API with `CI_JOB_TOKEN`.
+A pipeline started with a project trigger token is shown as its own chain, with the mark "started by trigger token".
+
+Run the tests with `npm test`.

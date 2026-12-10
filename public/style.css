@@ -1,0 +1,56 @@
+:root {
+  --ok: #1a7f37;
+  --fail: #cf222e;
+  --run: #0969da;
+  --idle: #8c959f;
+  --border: #d0d7de;
+  --bg-node: #f6f8fa;
+  --trigger-bg: rgba(9, 105, 218, 0.08);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  color: #1f2328;
+}
+[hidden] { display: none !important; }
+body { margin: 0; padding: 0 16px 32px; }
+button { font: inherit; cursor: pointer; }
+.muted { color: #656d76; }
+
+.top { display: flex; gap: 8px; align-items: baseline; padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+.top .title { font-weight: 700; font-size: 16px; }
+.top #add-open { margin-left: auto; }
+.offline { color: var(--fail); font-weight: 600; }
+
+.add-form { display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.add-form #add-url { flex: 1 1 420px; }
+.form-error { flex-basis: 100%; color: var(--fail); font-size: 13px; }
+
+.auth-banner { margin: 12px 0; padding: 12px; background: var(--fail); color: #fff; font-weight: 600; border-radius: 6px; }
+
+.lane { border-bottom: 1px dashed var(--border); padding: 10px 0; }
+.lane-head { display: flex; gap: 10px; align-items: baseline; font-size: 13px; margin-bottom: 8px; }
+.lane-head .name { font-weight: 700; font-size: 14px; }
+.lane-head .actions { margin-left: auto; display: flex; gap: 6px; }
+.lane-head .actions button { font-size: 12px; background: none; border: 1px solid var(--border); border-radius: 4px; padding: 1px 8px; }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: #fff8c5; border: 1px solid #d4a72c; }
+.lane-error { color: var(--fail); font-size: 13px; }
+.lane-line { font-size: 13px; }
+
+.graph { position: relative; overflow-x: auto; }
+.graph-inner { position: relative; }
+.graph svg { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+
+.node { position: absolute; box-sizing: border-box; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-node); font-size: 12px; overflow: hidden; }
+.node a { color: inherit; text-decoration: none; }
+.node a:hover { text-decoration: underline; }
+.node-head { box-sizing: border-box; height: 44px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.node-head .repo { display: block; font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 18px; }
+.node-head .meta { display: block; font-size: 11px; color: #656d76; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 16px; }
+.stage { height: 14px; line-height: 14px; font-size: 10px; text-transform: uppercase; color: #8c959f; padding: 0 8px; }
+.job { display: block; height: 16px; line-height: 16px; font-size: 11px; padding: 0 8px 0 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job.trigger { font-weight: 600; background: var(--trigger-bg); }
+.node.stub { border-style: dashed; color: #656d76; padding: 6px 8px; }
+.node.stub .label { font-weight: 600; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.st-success { color: var(--ok); }
+.st-failed { color: var(--fail); }
+.st-running, .st-pending { color: var(--run); }
+.st-other { color: var(--idle); }
