@@ -1,0 +1,11 @@
+# Leaf. Has main and release/1.x.
+stages: [apply]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+apply:
+  extends: .base
+  stage: apply
+  script: [echo "apply infra $CI_COMMIT_REF_NAME"]

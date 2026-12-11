@@ -1,0 +1,28 @@
+# A multi-project target that has its own child pipelines, then calls notifications main.
+stages: [build, children, notify]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build payments $CI_COMMIT_REF_NAME"]
+
+child-charge:
+  stage: children
+  trigger:
+    include: ci/charge.yml
+    strategy: depend
+
+child-refund:
+  stage: children
+  trigger:
+    include: ci/refund.yml
+
+notifications-main:
+  stage: notify
+  trigger:
+    project: __GROUP__/notifications
+    branch: main

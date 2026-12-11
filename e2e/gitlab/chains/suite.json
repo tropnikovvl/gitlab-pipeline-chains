@@ -1,0 +1,14 @@
+{
+  "description": "Multi-project and parent-child chains, a failing node, a skipped trigger, tags, a trigger-token call.",
+  "subgroup": "pipeline-chains-e2e",
+  "projects": ["notify", "docs", "deploy", "backend", "monorepo", "frontend", "legacy"],
+  "tags": { "frontend": ["v1.0.0", "v1.1.0"] },
+  "triggerTokens": [{ "target": "notify", "caller": "legacy", "variable": "NOTIFY_TRIGGER_TOKEN" }],
+  "runs": [
+    { "project": "backend", "ref": "main" },
+    { "project": "monorepo", "ref": "main" },
+    { "project": "legacy", "ref": "main" },
+    { "project": "frontend", "ref": "v1.1.0" },
+    { "project": "frontend", "ref": "v1.0.0" }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "description": "Branches and tags across repositories: same branch in two repos, a custom branch calling main, a tag calling a branch, main calling a custom branch, a trigger to a missing branch, a diamond.",
+  "subgroup": "pipeline-chains-refs",
+  "projects": ["notifications", "infra", "release", "payments", "orders", "gateway"],
+  "branches": {
+    "gateway": ["feature/checkout"],
+    "orders": ["feature/checkout"],
+    "infra": ["release/1.x"]
+  },
+  "tags": { "gateway": ["v1.2.0"] },
+  "runs": [
+    { "project": "gateway", "ref": "main" },
+    { "project": "gateway", "ref": "feature/checkout" },
+    { "project": "gateway", "ref": "v1.2.0" }
+  ]
+}

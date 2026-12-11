@@ -1,0 +1,11 @@
+# Leaf. Exists only on main.
+stages: [send]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+send:
+  extends: .base
+  stage: send
+  script: [echo "notify from $CI_COMMIT_REF_NAME"]

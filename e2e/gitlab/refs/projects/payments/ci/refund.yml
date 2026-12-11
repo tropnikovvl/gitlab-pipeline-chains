@@ -1,0 +1,11 @@
+# Child pipeline: refund
+stages: [run]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+refund:
+  extends: .base
+  stage: run
+  script: [echo "refund"]

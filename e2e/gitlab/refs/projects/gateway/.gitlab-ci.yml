@@ -1,0 +1,48 @@
+# Entry point. What it triggers depends on the ref it runs for.
+#   main               -> orders main + payments main (both then call notifications main: a diamond)
+#   feature/*          -> orders on the same branch + payments main (custom branch calls main)
+#   tag                -> release main (a tag calls a branch)
+stages: [build, deploy]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build gateway $CI_COMMIT_REF_NAME"]
+
+orders-main:
+  stage: deploy
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  trigger:
+    project: __GROUP__/orders
+    branch: main
+
+orders-same-branch:
+  stage: deploy
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^feature\//'
+  trigger:
+    project: __GROUP__/orders
+    branch: $CI_COMMIT_BRANCH
+
+payments-main:
+  stage: deploy
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH =~ /^feature\//'
+  trigger:
+    project: __GROUP__/payments
+    branch: main
+    strategy: depend
+
+release-main:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_TAG
+  trigger:
+    project: __GROUP__/release
+    branch: main

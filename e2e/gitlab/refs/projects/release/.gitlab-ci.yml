@@ -1,0 +1,17 @@
+# Started by a gateway tag on main. Calls infra on a custom branch.
+stages: [build, deploy]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "release $CI_COMMIT_REF_NAME"]
+
+infra-release-branch:
+  stage: deploy
+  trigger:
+    project: __GROUP__/infra
+    branch: release/1.x

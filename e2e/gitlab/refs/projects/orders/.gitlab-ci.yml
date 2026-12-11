@@ -1,0 +1,18 @@
+# Calls notifications on the same branch. notifications has no feature/checkout branch,
+# so on that branch the trigger fails and no downstream pipeline exists.
+stages: [build, notify]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build orders $CI_COMMIT_REF_NAME"]
+
+notifications-same-branch:
+  stage: notify
+  trigger:
+    project: __GROUP__/notifications
+    branch: $CI_COMMIT_REF_NAME

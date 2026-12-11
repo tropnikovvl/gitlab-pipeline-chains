@@ -2,10 +2,11 @@
 // Creates and runs GitLab test projects for UI tests of the pipeline chains viewer.
 // Uses `glab api`, so the glab login is the only credential. No local git commands.
 //
-//   node e2e/gitlab/setup.mjs setup   create the group, projects, CI files, trigger token, tags
-//   node e2e/gitlab/setup.mjs run     start a fresh set of pipelines for every scenario
+//   node e2e/gitlab/setup.mjs setup <suite>   create the subgroup, projects, CI files, branches, tags, trigger tokens
+//   node e2e/gitlab/setup.mjs run <suite>     start the pipelines listed in the suite's "runs"
 //
-// Both commands are safe to repeat.
+// A suite is a folder next to this script: <suite>/suite.json and <suite>/projects/<project>/...
+// Both commands are safe to repeat. Setup starts no pipelines: its commits carry "[skip ci]".
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -13,12 +14,8 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PARENT = process.env.E2E_PARENT_GROUP ?? 'tropnikovvl-group';
-const SUBGROUP = process.env.E2E_SUBGROUP ?? 'pipeline-chains-e2e';
-const GROUP = `${PARENT}/${SUBGROUP}`;
-// Leaves first, so that trigger targets exist before the projects that trigger them.
-const PROJECTS = ['notify', 'docs', 'deploy', 'backend', 'monorepo', 'frontend', 'legacy'];
-const TAGS = ['v1.0.0', 'v1.1.0'];
-const TEMPLATES = fileURLToPath(new URL('./projects/', import.meta.url));
+const HERE = fileURLToPath(new URL('.', import.meta.url));
+const RUN_GAP_MS = 3000;
 
 const enc = encodeURIComponent;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -50,18 +47,27 @@ function tryGet(path) {
   }
 }
 
-function ensureGroup() {
-  const existing = tryGet(`groups/${enc(GROUP)}`);
-  if (existing) return existing;
-  const parent = api('GET', `groups/${enc(PARENT)}`);
-  console.log(`create group ${GROUP}`);
-  return api('POST', 'groups', { name: SUBGROUP, path: SUBGROUP, parent_id: parent.id, visibility: 'private' });
+function loadSuite(name) {
+  if (!name) throw new Error('name a suite: ' + readdirSync(HERE).filter((d) => statSync(join(HERE, d)).isDirectory()).join(', '));
+  const dir = join(HERE, name);
+  const suite = JSON.parse(readFileSync(join(dir, 'suite.json'), 'utf8'));
+  return { ...suite, dir, group: `${PARENT}/${suite.subgroup}` };
 }
 
-function ensureProject(group, name) {
-  const existing = tryGet(`projects/${enc(`${GROUP}/${name}`)}`);
+function ensureGroup(suite) {
+  const existing = tryGet(`groups/${enc(suite.group)}`);
   if (existing) return existing;
-  console.log(`create project ${GROUP}/${name}`);
+  const parent = api('GET', `groups/${enc(PARENT)}`);
+  console.log(`create group ${suite.group}`);
+  return api('POST', 'groups', {
+    name: suite.subgroup, path: suite.subgroup, parent_id: parent.id, visibility: 'private',
+  });
+}
+
+function ensureProject(suite, group, name) {
+  const existing = tryGet(`projects/${enc(`${suite.group}/${name}`)}`);
+  if (existing) return existing;
+  console.log(`create project ${suite.group}/${name}`);
   return api('POST', 'projects', {
     name,
     path: name,
@@ -80,103 +86,92 @@ function listFiles(dir) {
   });
 }
 
-function renderTemplates(name) {
-  const root = join(TEMPLATES, name);
+function renderTemplates(suite, name) {
+  const root = join(suite.dir, 'projects', name);
   return listFiles(root).map((full) => ({
     path: relative(root, full),
     content: readFileSync(full, 'utf8')
-      .replaceAll('__GROUP_ENC__', enc(GROUP))
-      .replaceAll('__GROUP__', GROUP),
+      .replaceAll('__GROUP_ENC__', enc(suite.group))
+      .replaceAll('__GROUP__', suite.group),
   }));
 }
 
-// Commits changed CI files. "[skip ci]" keeps setup from starting pipelines; `run` starts them.
-function syncFiles(project, files) {
+// Commits changed CI files to one branch. "[skip ci]" keeps setup from starting pipelines.
+function syncFiles(project, files, branch) {
   const actions = [];
   for (const f of files) {
-    const current = tryGet(`projects/${project.id}/repository/files/${enc(f.path)}?ref=main`);
+    const current = tryGet(`projects/${project.id}/repository/files/${enc(f.path)}?ref=${enc(branch)}`);
     if (!current) actions.push({ action: 'create', file_path: f.path, content: f.content });
     else if (Buffer.from(current.content, 'base64').toString('utf8') !== f.content) {
       actions.push({ action: 'update', file_path: f.path, content: f.content });
     }
   }
   if (!actions.length) return;
-  console.log(`commit ${actions.length} file(s) to ${project.path_with_namespace}`);
+  console.log(`commit ${actions.length} file(s) to ${project.path_with_namespace} ${branch}`);
   api('POST', `projects/${project.id}/repository/commits`, {
-    branch: 'main',
+    branch,
     commit_message: 'ci: e2e scenario pipeline [skip ci]',
     actions,
   });
 }
 
-// legacy starts notify with a project trigger token, stored as a masked CI variable.
-function ensureTriggerToken(notify, legacy) {
-  if (tryGet(`projects/${legacy.id}/variables/NOTIFY_TRIGGER_TOKEN`)) return;
-  console.log('create trigger token in notify and CI variable in legacy');
-  const trigger = api('POST', `projects/${notify.id}/triggers`, { description: 'e2e: legacy calls notify' });
-  api('POST', `projects/${legacy.id}/variables`, {
-    key: 'NOTIFY_TRIGGER_TOKEN',
-    value: trigger.token,
-    masked: true,
-    protected: false,
-  });
+function ensureBranch(project, branch) {
+  if (tryGet(`projects/${project.id}/repository/branches/${enc(branch)}`)) return;
+  console.log(`create branch ${project.path_with_namespace} ${branch}`);
+  api('POST', `projects/${project.id}/repository/branches`, { branch, ref: 'main' });
 }
 
-function tagPipelinesThatRan(project, tag) {
-  return api('GET', `projects/${project.id}/pipelines?scope=tags&ref=${enc(tag)}&per_page=20`)
-    .filter((p) => p.status !== 'skipped');
+// Tags point at the main commit of the moment they are created. A later CI change does not move them.
+function ensureTag(project, tag) {
+  if (tryGet(`projects/${project.id}/repository/tags/${enc(tag)}`)) return;
+  console.log(`create tag ${project.path_with_namespace} ${tag}`);
+  api('POST', `projects/${project.id}/repository/tags`, { tag_name: tag, ref: 'main' });
 }
 
-// Each tag needs one pipeline that ran. The tag push pipeline is skipped by "[skip ci]" in the commit.
-async function ensureTags(frontend) {
-  for (const tag of TAGS) {
-    if (!tryGet(`projects/${frontend.id}/repository/tags/${enc(tag)}`)) {
-      console.log(`create tag ${tag}`);
-      api('POST', `projects/${frontend.id}/repository/tags`, { tag_name: tag, ref: 'main' });
-      await sleep(5000);
-    }
-    if (!tagPipelinesThatRan(frontend, tag).length) {
-      console.log(`start pipeline for tag ${tag}`);
-      api('POST', `projects/${frontend.id}/pipeline`, { ref: tag });
-      await sleep(3000);
-    }
-  }
+// The caller starts the target with a project trigger token, stored in a masked CI variable.
+function ensureTriggerToken(target, caller, variable) {
+  if (tryGet(`projects/${caller.id}/variables/${variable}`)) return;
+  console.log(`create trigger token in ${target.path} and CI variable ${variable} in ${caller.path}`);
+  const trigger = api('POST', `projects/${target.id}/triggers`, { description: `e2e: ${caller.path} calls ${target.path}` });
+  api('POST', `projects/${caller.id}/variables`, { key: variable, value: trigger.token, masked: true, protected: false });
 }
 
-function projects() {
-  return Object.fromEntries(PROJECTS.map((name) => [name, api('GET', `projects/${enc(`${GROUP}/${name}`)}`)]));
-}
-
-async function setup() {
-  const group = ensureGroup();
+function setup(suite) {
+  const group = ensureGroup(suite);
   const byName = {};
-  for (const name of PROJECTS) {
-    byName[name] = ensureProject(group, name);
-    syncFiles(byName[name], renderTemplates(name));
+  for (const name of suite.projects) {
+    const project = ensureProject(suite, group, name);
+    byName[name] = project;
+    const files = renderTemplates(suite, name);
+    syncFiles(project, files, 'main');
+    for (const branch of suite.branches?.[name] ?? []) {
+      ensureBranch(project, branch);
+      syncFiles(project, files, branch);
+    }
+    for (const tag of suite.tags?.[name] ?? []) ensureTag(project, tag);
   }
-  ensureTriggerToken(byName.notify, byName.legacy);
-  await ensureTags(byName.frontend);
-  console.log(`setup done: https://gitlab.com/${GROUP}`);
+  for (const t of suite.triggerTokens ?? []) ensureTriggerToken(byName[t.target], byName[t.caller], t.variable);
+  console.log(`setup done: https://gitlab.com/${suite.group}`);
 }
 
-function startPipeline(project, ref) {
-  const p = api('POST', `projects/${project.id}/pipeline`, { ref });
-  console.log(`${project.path_with_namespace} ${ref}: ${p.web_url}`);
+async function run(suite) {
+  for (const [i, r] of suite.runs.entries()) {
+    if (i > 0) await sleep(RUN_GAP_MS);
+    const project = api('GET', `projects/${enc(`${suite.group}/${r.project}`)}`);
+    const p = api('POST', `projects/${project.id}/pipeline`, { ref: r.ref });
+    console.log(`${project.path_with_namespace} ${r.ref}: ${p.web_url}`);
+  }
 }
 
-function run() {
-  const p = projects();
-  startPipeline(p.backend, 'main');
-  startPipeline(p.monorepo, 'main');
-  startPipeline(p.legacy, 'main');
-  // Rerun the old tag after the newer one: the viewer must still pick v1.1.0.
-  startPipeline(p.frontend, TAGS[0]);
-}
-
-const command = process.argv[2];
-if (command === 'setup') await setup();
-else if (command === 'run') run();
-else {
-  console.error('usage: node e2e/gitlab/setup.mjs setup|run');
-  process.exit(2);
+const [command, suiteName] = process.argv.slice(2);
+try {
+  if (command === 'setup') setup(loadSuite(suiteName));
+  else if (command === 'run') await run(loadSuite(suiteName));
+  else {
+    console.error('usage: node e2e/gitlab/setup.mjs setup|run <suite>');
+    process.exitCode = 2;
+  }
+} catch (e) {
+  console.error(e.message);
+  process.exitCode = 1;
 }
