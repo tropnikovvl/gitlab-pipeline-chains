@@ -222,3 +222,18 @@ test('the pipeline query asks for start, finish and duration', async () => {
   assert.match(PIPELINE_QUERY, /id iid status ref sha createdAt startedAt finishedAt path source/);
   assert.match(PIPELINE_QUERY, /name status webPath kind startedAt finishedAt duration/);
 });
+
+test('a pipeline reached twice is drawn once; the second trigger gets a duplicate stub', async () => {
+  const c = fakeGraphqlClient([
+    pipeline({ project: 'g/a', iid: 1, stages: ['s'], jobs: [
+      job('one', 's', 'SUCCESS', { bridge: true, downstream: link('g/b', 2) }),
+      job('two', 's', 'SUCCESS', { bridge: true, downstream: link('g/b', 2) }),
+    ] }),
+    pipeline({ project: 'g/b', iid: 2, source: 'pipeline', upstream: link('g/a', 1), stages: ['s'], jobs: [] }),
+  ]);
+  const { root } = await buildChain(c, { project: 'g/a', iid: '1' }, BASE);
+  assert.equal(root.children[0].kind, 'pipeline');
+  assert.equal(root.children[1].kind, 'stub');
+  assert.equal(root.children[1].reason, 'duplicate');
+  assert.equal(root.children[1].label, 'two');
+});

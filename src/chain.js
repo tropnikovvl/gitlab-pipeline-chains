@@ -155,7 +155,7 @@ export async function buildChain(client, start, baseUrl, cache = new Map()) {
       if (depth + 1 > MAX_DEPTH) return stub('depth-limit', t.name, t.status);
       const childRaw = await load(t.downstream);
       if (!childRaw) return stub('no-access', 'No access to the triggered pipeline', t.status);
-      if (visited.has(childRaw.id)) return stub('depth-limit', t.name, t.status);
+      if (visited.has(childRaw.id)) return stub('duplicate', t.name, t.status);
       return expand(childRaw, depth + 1);
     }));
     triggers.forEach((t, i) => {

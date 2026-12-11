@@ -39,6 +39,10 @@ async function readBody(req) {
   }
 }
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+// "localhost:3000" -> "localhost", "[::1]:3000" -> "[::1]".
+const hostName = (host = '') => host.replace(/:\d+$/, '').toLowerCase();
+
 const RATE_LIMIT_MESSAGE = 'GitLab rate limit reached, waiting before the next request';
 
 export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now }) {
@@ -216,7 +220,7 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
   async function chainFor(watch, shared) {
     try {
       const start = await findLatestPipeline(client, watch);
-      if (!start) return { watch, chain: null, error: 'No pipelines', viaTriggerToken: false, stale: false };
+      if (!start) return { watch, chain: null, error: null, empty: true, viaTriggerToken: false, stale: false };
       const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl, shared);
       const entry = { watch, chain: root, error: null, viaTriggerToken, stale: false };
       lastGood.set(watch.id, entry);
@@ -280,16 +284,26 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
     res.end(body);
   }
 
+  // Changes to watches.json run one at a time, so two requests cannot overwrite each other.
+  let writeQueue = Promise.resolve();
+  function exclusive(task) {
+    const run = writeQueue.then(task, task);
+    writeQueue = run.catch(() => {});
+    return run;
+  }
+
   return async (req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://localhost');
     try {
+      // Only local names: another site that points its domain at 127.0.0.1 (DNS rebinding) gets 403.
+      if (!LOCAL_HOSTS.has(hostName(req.headers.host))) throw new HttpError(403, 'Forbidden host');
       if (pathname === '/api/watches' && req.method === 'GET') return sendJson(res, 200, await readWatches(watchesPath));
-      if (pathname === '/api/watches' && req.method === 'POST') return await addWatch(req, res);
+      if (pathname === '/api/watches' && req.method === 'POST') return await exclusive(() => addWatch(req, res));
       const del = pathname.match(/^\/api\/watches\/([^/]+)$/);
-      if (del && req.method === 'DELETE') return await deleteWatch(res, decodeURIComponent(del[1]));
-      if (del && req.method === 'PATCH') return await changeRef(req, res, decodeURIComponent(del[1]));
+      if (del && req.method === 'DELETE') return await exclusive(() => deleteWatch(res, decodeURIComponent(del[1])));
+      if (del && req.method === 'PATCH') return await exclusive(() => changeRef(req, res, decodeURIComponent(del[1])));
       const show = pathname.match(/^\/api\/watches\/([^/]+)\/show$/);
-      if (show && req.method === 'POST') return await showHidden(res, decodeURIComponent(show[1]));
+      if (show && req.method === 'POST') return await exclusive(() => showHidden(res, decodeURIComponent(show[1])));
       const refs = pathname.match(/^\/api\/watches\/([^/]+)\/refs$/);
       if (refs && req.method === 'GET') return await listRefs(res, decodeURIComponent(refs[1]), searchParams.get('search'));
       if (pathname === '/api/chains' && req.method === 'GET') return await chains(res, searchParams.get('fresh') === '1');

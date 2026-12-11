@@ -186,3 +186,8 @@ test('elapsed gives finished minus started, or now minus started while running',
   assert.equal(elapsed('2026-12-11T10:00:00Z', null, Date.parse('2026-12-11T10:00:30Z')), 30);
   assert.equal(elapsed(null, null), null);
 });
+
+test('an empty lane is neither a problem nor running', async () => {
+  const { entrySortKey } = await import('../public/layout.js');
+  assert.equal(entrySortKey({ watch: { project: 'g/x' }, chain: null, error: null, empty: true }).rank, 2);
+});

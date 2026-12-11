@@ -158,6 +158,7 @@ const STUB_TEXT = {
   'no-access': () => 'the token cannot see this project',
   'upstream-hidden': () => 'linked, but hidden from the token',
   'depth-limit': () => 'chain is deeper than 10 levels',
+  duplicate: () => 'already drawn in this chain',
 };
 
 function renderStubNode(node) {
@@ -354,6 +355,7 @@ function renderLane(entry, alsoShown = []) {
 
   let body;
   if (error) body = el('div', { class: 'lane-error' }, error);
+  else if (!chain) body = el('div', { class: 'muted' }, 'No pipelines on this branch or tag yet');
   else if (collapsed) body = el('div', { class: 'lane-line' }, summary.line);
   else body = renderGraph(chain, watch.id);
 

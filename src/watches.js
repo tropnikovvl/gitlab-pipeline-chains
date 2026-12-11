@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile, rename } from 'node:fs/promises';
 
 export function validateRef(ref) {
   if (!ref || typeof ref !== 'object') return 'has no "ref"';
@@ -56,6 +56,9 @@ export async function readWatches(path) {
   return list;
 }
 
+// Writes a temporary file and renames it, so a crash never leaves half a file.
 export async function writeWatches(path, list) {
-  await writeFile(path, JSON.stringify(list, null, 2) + '\n');
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(list, null, 2) + '\n');
+  await rename(tmp, path);
 }

@@ -249,10 +249,13 @@ test('GET /api/chains: fetch rejection -> lane error, status 200', async (t) => 
   assert.match((await res.json()).entries[0].error, /unreachable/);
 });
 
-test('GET /api/chains: no pipelines -> error "No pipelines"', async (t) => {
+test('GET /api/chains: no pipelines -> an empty lane, not an error', async (t) => {
   const s = await start({ watches: [twoWatches[1]], rest: () => [] });
   t.after(s.close);
-  assert.equal((await (await fetch(`${s.base}/api/chains`)).json()).entries[0].error, 'No pipelines');
+  const [entry] = (await (await fetch(`${s.base}/api/chains`)).json()).entries;
+  assert.equal(entry.error, null);
+  assert.equal(entry.empty, true);
+  assert.equal(entry.chain, null);
 });
 
 test('GET /api/chains: auth error -> 401 with token message', async (t) => {
@@ -377,7 +380,7 @@ test('single refresh updates the cached list for other tabs', async (t) => {
   iid = 0;
   await refreshOne(s, 'ok');
   const { entries } = await getChains(s);
-  assert.equal(entries[0].error, 'No pipelines');
+  assert.equal(entries[0].empty, true);
   assert.equal(calls, 2);
 });
 
@@ -460,4 +463,26 @@ test('POST show on a path that is not hidden -> 404', async (t) => {
   const s = await start({ watches: groupWatch, rest: chainGroupRest, restPage: chainGroupPage });
   t.after(s.close);
   assert.equal((await fetch(`${s.base}/api/watches/${encodeURIComponent('g1:group/x')}/show`, { method: 'POST' })).status, 404);
+});
+
+test('two adds at the same time are both saved', async (t) => {
+  const s = await start({ rest: (p) => ({ default_branch: 'main', path: p }) });
+  t.after(s.close);
+  await Promise.all(['a', 'b', 'c', 'd'].map((n) => post(`${s.base}/api/watches`, { url: `https://gitlab.com/g/${n}` })));
+  const list = await (await fetch(`${s.base}/api/watches`)).json();
+  assert.deepEqual(list.map((w) => w.project).sort(), ['g/a', 'g/b', 'g/c', 'g/d']);
+});
+
+test('a request with a foreign Host header is refused', async (t) => {
+  const s = await start({ rest: () => [] });
+  t.after(s.close);
+  const port = new URL(s.base).port;
+  const status = (host) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: '/api/watches', headers: { host } }, (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+  });
+  assert.equal(await status('evil.example.com'), 403);
+  assert.equal(await status(`evil.example.com:${port}`), 403);
+  assert.equal(await status(`localhost:${port}`), 200);
+  assert.equal(await status(`127.0.0.1:${port}`), 200);
+  assert.equal(await status(`[::1]:${port}`), 200);
 });
