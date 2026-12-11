@@ -114,8 +114,9 @@ async function showBusy(watchId, task) {
 function renderPipelineNode(node, watchId) {
   const head = el('div', { class: 'node-head' },
     refreshButton(watchId, 'node-refresh', ''),
-    el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener' },
-      iconEl(node.status), ` ${node.project}`),
+    // Nodes show the project name; the full path is in the tooltip.
+    el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener', title: node.project },
+      iconEl(node.status), ` ${node.project.split('/').pop()}`),
     el('span', { class: 'meta' },
       `#${pipelineNumber(node)} · ${node.ref} · ${String(node.sha).slice(0, 8)} · ${timeAgo(node.createdAt)}`));
   const body = node.stages.flatMap((stage) => [
@@ -302,7 +303,9 @@ function renderLane(entry, alsoShown = []) {
     : '';
 
   const head = el('div', { class: 'lane-head' },
-    el('span', { class: `name ${statusClass(status)}` }, `${icon(status)} ${watch.project} /`),
+    // Inside a group the headers already show the path, so a member lane shows only the project name.
+    el('span', { class: `name ${statusClass(status)}`, title: watch.project },
+      `${icon(status)} ${watch.group ? watch.project.split('/').pop() : watch.project} /`),
     el('button', {
       type: 'button', class: `ref-picker ${statusClass(status)}`, title: 'Choose a branch or tag',
       onclick: (ev) => openRefPicker(watch, ev.currentTarget),
@@ -312,7 +315,6 @@ function renderLane(entry, alsoShown = []) {
     stale ? el('span', { class: 'badge' }, 'old data') : null,
     alsoShown?.length ? el('span', { class: 'muted also' }, `also covers ${alsoShown.join(', ')}`) : null,
     el('span', { class: 'actions' },
-      refreshButton(watch.id, '', ' refresh'),
       chain ? el('button', {
         type: 'button',
         onclick: () => { setCollapsed(watch.id, !collapsed); render(lastEntries); },
