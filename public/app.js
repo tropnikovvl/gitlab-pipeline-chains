@@ -28,6 +28,8 @@ const ICONS = {
 const icon = (status) => ICONS[status] ?? '○';
 const statusClass = (status) =>
   ['success', 'failed', 'running', 'pending'].includes(status) ? `st-${status}` : 'st-other';
+// The icon carries the status color. Link text inside nodes keeps the normal text color.
+const iconEl = (status) => el('span', { class: `icon ${statusClass(status)}` }, icon(status));
 
 function timeAgo(iso) {
   const min = Math.round((Date.now() - Date.parse(iso)) / 60_000);
@@ -61,16 +63,16 @@ function firstPipeline(node) {
 
 function renderPipelineNode(node) {
   const head = el('div', { class: 'node-head' },
-    el('a', { class: `repo ${statusClass(node.status)}`, href: node.webUrl, target: '_blank', rel: 'noopener' },
-      `${icon(node.status)} ${node.project}`),
+    el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener' },
+      iconEl(node.status), ` ${node.project}`),
     el('span', { class: 'meta' },
       `#${pipelineNumber(node)} · ${node.ref} · ${String(node.sha).slice(0, 8)} · ${timeAgo(node.createdAt)}`));
   const body = node.stages.flatMap((stage) => [
     el('div', { class: 'stage' }, stage.name),
     ...stage.jobs.map((job) => el(job.webUrl ? 'a' : 'span', {
-      class: `job ${statusClass(job.status)}${job.isTrigger ? ' trigger' : ''}`,
+      class: `job${job.isTrigger ? ' trigger' : ''}`,
       href: job.webUrl, target: '_blank', rel: 'noopener', title: `${job.name}: ${job.status}`,
-    }, `${icon(job.status)} ${job.name}${job.isTrigger ? ' ⇢' : ''}`)),
+    }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`)),
   ]);
   return [head, ...body];
 }
@@ -84,7 +86,7 @@ const STUB_TEXT = {
 
 function renderStubNode(node) {
   return [
-    el('span', { class: 'label' }, `${icon(node.status)} ${node.label}`),
+    el('span', { class: 'label' }, iconEl(node.status), ` ${node.label}`),
     el('span', { class: 'meta' }, STUB_TEXT[node.reason]?.(node) ?? ''),
   ];
 }
