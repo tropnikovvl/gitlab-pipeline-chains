@@ -10,7 +10,7 @@ mkdocs:
   stage: build
   script: [echo "build docs", sleep 5]
 
-pages:
+publish:
   extends: .base
   stage: publish
   script: [echo "publish docs"]
