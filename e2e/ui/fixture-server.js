@@ -121,10 +121,19 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
         if (!ref) throw new GitlabNotFoundError();
         return { id: Number(single[1]), ref, tag: ref.startsWith('v') };
       }
+      // Like GitLab, `search` ignores case; `^term` matches the start of a name and `term$` its end.
+      const found = (name) => {
+        if (!query.search) return true;
+        const term = query.search.toLowerCase();
+        const n = name.toLowerCase();
+        if (term.startsWith('^')) return n.startsWith(term.slice(1));
+        if (term.endsWith('$')) return n.endsWith(term.slice(0, -1));
+        return n.includes(term);
+      };
       if (rest === '/repository/branches') {
-        return Object.keys(latest).filter((r) => !r.startsWith('v')).map((name) => ({ name, default: name === 'main' }));
+        return Object.keys(latest).filter((r) => !r.startsWith('v') && found(r)).map((name) => ({ name, default: name === 'main' }));
       }
-      if (rest === '/repository/tags') return Object.keys(latest).filter((r) => r.startsWith('v')).reverse().map((name) => ({ name }));
+      if (rest === '/repository/tags') return Object.keys(latest).filter((r) => r.startsWith('v') && found(r)).reverse().map((name) => ({ name }));
       throw new GitlabNotFoundError();
     },
     async restPage(path) {

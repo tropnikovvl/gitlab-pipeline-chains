@@ -372,3 +372,38 @@ test('a server error of a lane refresh shows the server message', { skip }, asyn
   await page.waitFor(() => !document.getElementById('auth-banner').hidden);
   assert.equal(await page.eval(() => document.getElementById('auth-banner').textContent), 'watches.json: entry 0 has no "project"');
 });
+
+test('the ref picker hides latest tag without tags and active branches without other branches', { skip }, async () => {
+  // top/app has only the branch main and no tags.
+  await page.eval(new Function(`${laneOf('app')}.querySelector('.ref-picker').click();`));
+  await page.waitFor(() => document.querySelector('.ref-menu .ref-group'));
+  const items = await page.eval(() => [...document.querySelectorAll('.ref-menu .ref-item, .ref-menu .ref-group')].map((x) => x.textContent));
+  assert.deepEqual(items, ['Branches', 'main', 'Tags']);
+  assert.doesNotMatch(await page.eval(() => document.querySelector('.ref-menu .ref-list').textContent), /null/);
+  // A search that finds nothing does not hide the modes: they depend on the whole project.
+  await page.eval(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+  await page.eval(new Function(`${laneOf('solo/app')}.querySelector('.ref-picker').click();`));
+  await page.waitFor(() => document.querySelector('.ref-menu .ref-group'));
+  await page.eval(() => {
+    const input = document.querySelector('.ref-menu input');
+    input.value = 'zzz';
+    input.dispatchEvent(new Event('input'));
+  });
+  await page.waitFor(() => [...document.querySelectorAll('.ref-menu .ref-note')].length === 2);
+  const filtered = await page.eval(() => [...document.querySelectorAll('.ref-menu .ref-item')].map((x) => x.textContent));
+  assert.deepEqual(filtered, ['latest tag', 'all active branches · 1 day', 'all active branches · 3 days']);
+});
+
+test('the ref picker keeps the mode a lane uses now, even when the project has no tags', { skip }, async () => {
+  const other = await startFixtureServer({ watches: [{ id: 'grp', group: 'top', overrides: { 'top/app': { type: 'latest-tag' } } }] });
+  try {
+    await page.goto(other.url);
+    await page.waitFor(() => document.querySelector('.lane') && !document.getElementById('refresh-all').disabled);
+    await page.eval(new Function(`${laneOf('app')}.querySelector('.ref-picker').click();`));
+    await page.waitFor(() => document.querySelector('.ref-menu .ref-group'));
+    const items = await page.eval(() => [...document.querySelectorAll('.ref-menu .ref-item')].map((x) => [x.textContent, x.classList.contains('current')]));
+    assert.deepEqual(items, [['latest tag', true], ['main', false]]);
+  } finally {
+    await other.close();
+  }
+});

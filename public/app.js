@@ -774,6 +774,10 @@ function openRefPicker(watch, anchor) {
     ...(names.length ? names.map((n) => item(n, { type, name: n })) : [el('div', { class: 'ref-note' }, 'none found')]),
   ];
 
+  // The modes depend on the whole project, so the first load without a search decides them:
+  // "latest tag" needs a tag, "all active branches" a branch other than the default one.
+  // The mode the lane uses now always stays in the list.
+  let modes = null;
   let seq = 0;
   const load = async () => {
     const mine = ++seq;
@@ -786,14 +790,22 @@ function openRefPicker(watch, anchor) {
         list.replaceChildren(el('div', { class: 'ref-note form-error' }, data.error));
         return;
       }
-      list.replaceChildren(
-        item('latest tag', { type: 'latest-tag' }),
-        item('all active branches · 1 day', { type: 'active-branches', days: 1 }),
-        item('all active branches · 3 days', { type: 'active-branches', days: 3 }),
+      if (!search) {
+        modes = {
+          tag: data.tags.length > 0,
+          branches: data.branches.some((b) => b !== data.defaultBranch),
+        };
+      }
+      const showTag = modes?.tag !== false || watch.ref.type === 'latest-tag';
+      const showBranches = modes?.branches !== false || watch.ref.type === 'active-branches';
+      list.replaceChildren(...[
+        showTag ? item('latest tag', { type: 'latest-tag' }) : null,
+        showBranches ? item('all active branches · 1 day', { type: 'active-branches', days: 1 }) : null,
+        showBranches ? item('all active branches · 3 days', { type: 'active-branches', days: 3 }) : null,
         // The default branch first, then the rest in GitLab's order.
         ...group('Branches', [...data.branches.filter((b) => b === data.defaultBranch), ...data.branches.filter((b) => b !== data.defaultBranch)], 'branch'),
         ...group('Tags', data.tags, 'tag'),
-      );
+      ].filter(Boolean));
     } catch {
       if (mine === seq) list.replaceChildren(el('div', { class: 'ref-note form-error' }, 'No connection to the server'));
     }
