@@ -1,6 +1,6 @@
 import { layoutChain, summarizeChain, pipelineNumber } from './layout.js';
 
-const POLL_MS = 30_000;
+const DEFAULT_INTERVAL_SEC = 30;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const $ = (id) => document.getElementById(id);
@@ -61,8 +61,16 @@ function firstPipeline(node) {
 
 // ---------- graph ----------
 
-function renderPipelineNode(node) {
+function refreshButton(watchId, cls, label) {
+  return el('button', {
+    type: 'button', class: cls, title: 'Refresh this chain now',
+    onclick: (ev) => refreshLane(watchId, ev.currentTarget),
+  }, label);
+}
+
+function renderPipelineNode(node, watchId) {
   const head = el('div', { class: 'node-head' },
+    refreshButton(watchId, 'node-refresh', '↻'),
     el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener' },
       iconEl(node.status), ` ${node.project}`),
     el('span', { class: 'meta' },
@@ -91,7 +99,7 @@ function renderStubNode(node) {
   ];
 }
 
-function renderGraph(root) {
+function renderGraph(root, watchId) {
   const layout = layoutChain(root);
   const inner = el('div', { class: 'graph-inner', style: { width: `${layout.width}px`, height: `${layout.height}px` } });
 
@@ -120,7 +128,7 @@ function renderGraph(root) {
     inner.append(el('div', {
       class: isPipeline ? 'node' : 'node stub',
       style: { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` },
-    }, isPipeline ? renderPipelineNode(b.node) : renderStubNode(b.node)));
+    }, isPipeline ? renderPipelineNode(b.node, watchId) : renderStubNode(b.node)));
   }
   return el('div', { class: 'graph' }, inner);
 }
@@ -156,6 +164,7 @@ function renderLane(entry) {
     viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
     stale ? el('span', { class: 'badge' }, 'old data') : null,
     el('span', { class: 'actions' },
+      refreshButton(watch.id, '', '↻ refresh'),
       chain ? el('button', {
         type: 'button',
         onclick: () => { setCollapsed(watch.id, !collapsed); render(lastEntries); },
@@ -165,7 +174,7 @@ function renderLane(entry) {
   let body;
   if (error) body = el('div', { class: 'lane-error' }, error);
   else if (collapsed) body = el('div', { class: 'lane-line' }, summary.line);
-  else body = renderGraph(chain);
+  else body = renderGraph(chain, watch.id);
 
   return el('section', { class: 'lane' }, head, body);
 }
@@ -181,13 +190,62 @@ function render(entries) {
   }
 }
 
-let inFlight = false;
+function showRateLimit(until) {
+  const notice = $('rate-limit');
+  if (until) {
+    const sec = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    notice.textContent = `GitLab rate limit: next request in ${sec} s`;
+    notice.hidden = false;
+  } else {
+    notice.hidden = true;
+  }
+}
 
-async function refresh() {
-  if (inFlight) return;
-  inFlight = true;
+const stamp = () => { $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}`; };
+
+// Rebuilds one chain on the server, past its cache, and redraws only that lane.
+async function refreshLane(watchId, button) {
+  if (button) button.disabled = true;
   try {
-    const res = await fetch('/api/chains');
+    const res = await fetch(`/api/chains/${encodeURIComponent(watchId)}/refresh`, { method: 'POST' });
+    if (res.status === 401 || res.status === 404) return refresh();
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error);
+    $('offline').hidden = true;
+    render(lastEntries.map((e) => (e.watch.id === watchId ? body.entry : e)));
+    showRateLimit(body.rateLimitedUntil);
+    stamp();
+  } catch {
+    $('offline').hidden = false;
+    if (button) button.disabled = false;
+  }
+}
+
+let inFlight = null;
+let freshQueued = false;
+
+// A click on the global button always gets its own fresh run: when an auto refresh
+// is in flight, the fresh run starts right after it. The button stays disabled until done.
+async function refresh(fresh = false, button = null) {
+  if (inFlight) {
+    if (!fresh) return inFlight;
+    freshQueued = true;
+    if (button) button.disabled = true;
+    await inFlight;
+    if (!freshQueued) return inFlight;
+  }
+  freshQueued = false;
+  if (button) button.disabled = true;
+  inFlight = load(fresh).finally(() => {
+    inFlight = null;
+    if (button) button.disabled = false;
+  });
+  return inFlight;
+}
+
+async function load(fresh) {
+  try {
+    const res = await fetch(fresh ? '/api/chains?fresh=1' : '/api/chains');
     const body = await res.json();
     $('offline').hidden = true;
     const banner = $('auth-banner');
@@ -202,20 +260,11 @@ async function refresh() {
     } else {
       banner.hidden = true;
       render(body.entries);
-      const notice = $('rate-limit');
-      if (body.rateLimitedUntil) {
-        const sec = Math.max(0, Math.ceil((body.rateLimitedUntil - Date.now()) / 1000));
-        notice.textContent = `GitLab rate limit: next request in ${sec} s`;
-        notice.hidden = false;
-      } else {
-        notice.hidden = true;
-      }
+      showRateLimit(body.rateLimitedUntil);
     }
-    $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}`;
+    stamp();
   } catch {
     $('offline').hidden = false;
-  } finally {
-    inFlight = false;
   }
 }
 
@@ -264,6 +313,28 @@ function setupForm() {
   });
 }
 
+// ---------- auto refresh ----------
+
+let timer = null;
+
+function setupAutoRefresh() {
+  const select = $('interval');
+  const saved = localStorage.getItem('refreshSec');
+  select.value = saved ?? String(DEFAULT_INTERVAL_SEC);
+  if (select.selectedIndex < 0) select.value = String(DEFAULT_INTERVAL_SEC);
+  const schedule = () => {
+    clearInterval(timer);
+    const sec = Number(select.value);
+    timer = sec > 0 ? setInterval(() => refresh(), sec * 1000) : null;
+  };
+  select.addEventListener('change', () => {
+    localStorage.setItem('refreshSec', select.value);
+    schedule();
+  });
+  $('refresh-all').addEventListener('click', (ev) => refresh(true, ev.currentTarget));
+  schedule();
+}
+
 setupForm();
+setupAutoRefresh();
 refresh();
-setInterval(refresh, POLL_MS);

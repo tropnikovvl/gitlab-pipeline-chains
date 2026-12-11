@@ -26,7 +26,7 @@ input, select {
 
 .top { display: flex; gap: 8px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
 .top .title { font-weight: 700; font-size: 16px; }
-.top #add-open { margin-left: auto; }
+.top .spacer { margin-left: auto; }
 .offline { color: var(--fail); font-weight: 600; }
 
 .add-form { display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--border); }
@@ -64,3 +64,11 @@ input, select {
 .st-failed { color: var(--fail); }
 .st-running, .st-pending { color: var(--run); }
 .st-other { color: var(--idle); }
+
+.node-refresh {
+  position: absolute; top: 4px; right: 4px; padding: 0 5px; font-size: 12px; line-height: 18px;
+  border-color: transparent; background: transparent; color: #656d76;
+}
+.node-refresh:hover { border-color: var(--border); background: #fff; }
+.node .node-head { padding-right: 28px; }
+button:disabled { opacity: 0.5; cursor: progress; }

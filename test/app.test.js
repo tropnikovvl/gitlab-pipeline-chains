@@ -279,3 +279,49 @@ test('429 with no earlier data shows a rate limit error in the lane', async (t) 
   assert.match(entries[0].error, /rate limit/);
   assert.ok(rateLimitedUntil > Date.now());
 });
+
+const refreshOne = (s, id) => fetch(`${s.base}/api/chains/${id}/refresh`, { method: 'POST' });
+
+test('POST /api/chains/:id/refresh rebuilds one watch past the cache', async (t) => {
+  const calls = [];
+  const s = await start({ watches: twoWatches, rest: (p) => { calls.push(p); return [{ iid: 4812 }]; } });
+  t.after(s.close);
+  await getChains(s);
+  assert.equal(calls.length, 2);
+  const res = await refreshOne(s, 'ok');
+  assert.equal(res.status, 200);
+  const { entry, rateLimitedUntil } = await res.json();
+  assert.equal(entry.watch.id, 'ok');
+  assert.equal(entry.chain.project, 'group/backend');
+  assert.equal(rateLimitedUntil, null);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2], '/projects/group%2Fbackend/pipelines');
+});
+
+test('single refresh updates the cached list for other tabs', async (t) => {
+  let iid = 4812;
+  let calls = 0;
+  const s = await start({ watches: [twoWatches[1]], rest: () => { calls += 1; return iid ? [{ iid }] : []; } });
+  t.after(s.close);
+  await getChains(s);
+  iid = 0;
+  await refreshOne(s, 'ok');
+  const { entries } = await getChains(s);
+  assert.equal(entries[0].error, 'No pipelines');
+  assert.equal(calls, 2);
+});
+
+test('single refresh of an unknown watch -> 404', async (t) => {
+  const s = await start({ watches: [], rest: () => [] });
+  t.after(s.close);
+  assert.equal((await refreshOne(s, 'nope')).status, 404);
+});
+
+test('GET /api/chains?fresh=1 skips the cache', async (t) => {
+  let calls = 0;
+  const s = await start({ watches: [twoWatches[1]], rest: () => { calls += 1; return [{ iid: 4812 }]; } });
+  t.after(s.close);
+  await getChains(s);
+  await (await fetch(`${s.base}/api/chains?fresh=1`)).json();
+  assert.equal(calls, 2);
+});

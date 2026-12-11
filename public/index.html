@@ -11,9 +11,18 @@
   <header class="top">
     <span class="title">gitlab pipelines</span>
     <span id="updated">loading…</span>
-    <span class="muted">· auto refresh 30 s</span>
     <span id="offline" class="offline" hidden>no connection to the server</span>
     <span id="rate-limit" class="offline" hidden></span>
+    <span class="spacer"></span>
+    <label class="muted" for="interval">auto refresh</label>
+    <select id="interval" title="Auto refresh interval">
+      <option value="0">off</option>
+      <option value="10">10 s</option>
+      <option value="30">30 s</option>
+      <option value="60">1 min</option>
+      <option value="300">5 min</option>
+    </select>
+    <button id="refresh-all" type="button" title="Refresh all chains now">↻ refresh</button>
     <button id="add-open" type="button">+ add</button>
   </header>
 

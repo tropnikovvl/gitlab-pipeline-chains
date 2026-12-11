@@ -170,13 +170,31 @@ export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_00
     return { entries, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
   }
 
-  async function chains(res) {
-    if (!cached || now() - cached.at >= cacheMs) {
+  async function chains(res, fresh) {
+    if (fresh || !cached || now() - cached.at >= cacheMs) {
       const promise = computeChains();
       cached = { at: now(), promise };
       promise.catch(() => { if (cached?.promise === promise) cached = null; });
     }
     sendJson(res, 200, await cached.promise);
+  }
+
+  // Rebuilds one watch now, past the cache, and puts the result into the cached list.
+  async function refreshOne(res, id) {
+    const list = await readWatches(watchesPath);
+    const watch = list.find((w) => w.id === id);
+    if (!watch) throw new HttpError(404, 'Watch not found');
+    const entry = now() < blockedUntil ? fromLastGood(watch, RATE_LIMIT_MESSAGE) : await chainFor(watch, new Map());
+    const rateLimitedUntil = now() < blockedUntil ? blockedUntil : null;
+    if (cached) {
+      const promise = cached.promise.then((r) => ({
+        entries: r.entries.map((e) => (e.watch.id === id ? entry : e)),
+        rateLimitedUntil,
+      }));
+      cached = { at: cached.at, promise };
+      promise.catch(() => { if (cached?.promise === promise) cached = null; });
+    }
+    sendJson(res, 200, { entry, rateLimitedUntil });
   }
 
   async function serveStatic(res, path) {
@@ -188,13 +206,15 @@ export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_00
   }
 
   return async (req, res) => {
-    const { pathname } = new URL(req.url, 'http://localhost');
+    const { pathname, searchParams } = new URL(req.url, 'http://localhost');
     try {
       if (pathname === '/api/watches' && req.method === 'GET') return sendJson(res, 200, await readWatches(watchesPath));
       if (pathname === '/api/watches' && req.method === 'POST') return await addWatch(req, res);
       const del = pathname.match(/^\/api\/watches\/([^/]+)$/);
       if (del && req.method === 'DELETE') return await deleteWatch(res, decodeURIComponent(del[1]));
-      if (pathname === '/api/chains' && req.method === 'GET') return await chains(res);
+      if (pathname === '/api/chains' && req.method === 'GET') return await chains(res, searchParams.get('fresh') === '1');
+      const one = pathname.match(/^\/api\/chains\/([^/]+)\/refresh$/);
+      if (one && req.method === 'POST') return await refreshOne(res, decodeURIComponent(one[1]));
       if (pathname.startsWith('/api/')) throw new HttpError(404, 'Not found');
       if (req.method === 'GET') return await serveStatic(res, pathname);
       throw new HttpError(404, 'Not found');
