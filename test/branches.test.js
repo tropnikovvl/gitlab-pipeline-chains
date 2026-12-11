@@ -5,10 +5,15 @@ import { GitlabError, GitlabAuthError } from '../src/gitlab-client.js';
 
 const NOW = Date.parse('2026-12-11T12:00:00Z');
 
-function branchClient(list, calls = []) {
+// Answers the project lookup with its default branch (not counted in calls) and the branch list.
+function branchClient(list, calls = [], projectCalls = []) {
   return {
     calls,
     async rest(path, query) {
+      if (!path.endsWith('/pipelines')) {
+        projectCalls.push(path);
+        return { default_branch: 'main' };
+      }
       calls.push({ path, query });
       if (list instanceof Error) throw list;
       return list;
@@ -38,8 +43,8 @@ test('an active-branches lane becomes one branch lane per active branch', async 
     ['w1 main', { type: 'branch', name: 'main' }],
     ['w1 feature/checkout', { type: 'branch', name: 'feature/checkout' }],
   ]);
-  assert.deepEqual(lanes[1].parent, { id: 'w1', project: 'g/orders', ref: base.ref });
-  assert.deepEqual(branchSets, [{ id: 'w1', project: 'g/orders', ref: base.ref, count: 2, error: null }]);
+  assert.deepEqual(lanes[1].parent, { id: 'w1', project: 'g/orders', ref: base.ref, defaultBranch: 'main' });
+  assert.deepEqual(branchSets, [{ id: 'w1', project: 'g/orders', ref: base.ref, count: 2, error: null, defaultBranch: 'main' }]);
   assert.equal(calls[0].path, '/projects/g%2Forders/pipelines');
   assert.deepEqual(calls[0].query, {
     scope: 'branches', updated_after: '2026-12-04T12:00:00.000Z', order_by: 'updated_at', sort: 'desc', per_page: 100,
@@ -94,4 +99,19 @@ test('clear() forces a new branch read but keeps the last list if that read fail
   fail = true;
   assert.deepEqual(await resolver.branches('g/orders', 7), ['main', 'feature/checkout', 'hotfix/42']);
   assert.equal(calls.length, 2);
+});
+
+test('the default branch comes first, and the project lookup is cached', async () => {
+  const projectCalls = [];
+  const resolver = createBranchResolver({
+    client: branchClient([{ ref: 'feature/a' }, { ref: 'main' }, { ref: 'feature/b' }], [], projectCalls),
+    now: () => NOW,
+  });
+  const base = [{ id: 'w1', project: 'g/orders', ref: { type: 'active-branches', days: 1 } }];
+  const { lanes } = await expandActiveBranches(base, resolver);
+  assert.deepEqual(lanes.map((l) => l.ref.name), ['main', 'feature/a', 'feature/b']);
+  assert.equal(lanes[0].parent.defaultBranch, 'main');
+  resolver.clear();
+  await expandActiveBranches(base, resolver);
+  assert.deepEqual(projectCalls, ['/projects/g%2Forders']);
 });

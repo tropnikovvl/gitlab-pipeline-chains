@@ -506,7 +506,10 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
         if (!duplicates.has(item.entry.watch.id)) into.push(renderLane(item.entry, covered.get(item.entry.watch.id)));
         continue;
       }
-      const members = mode === 'added' ? item.members : sortItems(item.members.map((entry) => ({ entry }))).map((i) => i.entry);
+      const sorted = mode === 'added' ? item.members : sortItems(item.members.map((entry) => ({ entry }))).map((i) => i.entry);
+      // The default branch stays on top in every sort mode.
+      const isDefault = (m) => m.watch.ref.name === item.set.defaultBranch;
+      const members = [...sorted.filter(isDefault), ...sorted.filter((m) => !isDefault(m))];
       const box = [...renderBranchHead(item.set, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
       if (!folded(item.set.id, 'branches')) {
         for (const m of members) if (!duplicates.has(m.watch.id)) box.push(renderLane(m, covered.get(m.watch.id)));
@@ -712,7 +715,8 @@ function openRefPicker(watch, anchor) {
         item('latest tag', { type: 'latest-tag' }),
         item('all active branches · 1 day', { type: 'active-branches', days: 1 }),
         item('all active branches · 3 days', { type: 'active-branches', days: 3 }),
-        ...group('Branches', data.branches, 'branch'),
+        // The default branch first, then the rest in GitLab's order.
+        ...group('Branches', [...data.branches.filter((b) => b === data.defaultBranch), ...data.branches.filter((b) => b !== data.defaultBranch)], 'branch'),
         ...group('Tags', data.tags, 'tag'),
       );
     } catch {

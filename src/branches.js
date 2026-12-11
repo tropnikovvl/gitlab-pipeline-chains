@@ -16,7 +16,17 @@ export function parseBranchLaneId(id) {
 // Reads the branches with recent pipelines of a project and keeps the list for ttlMs.
 export function createBranchResolver({ client, ttlMs = DEFAULT_TTL_MS, now = Date.now }) {
   const cache = new Map();
+  // The default branch rarely changes; it is read once per project and kept for the process.
+  const defaults = new Map();
   return {
+    async defaultBranch(project) {
+      if (!defaults.has(project)) {
+        defaults.set(project, client.rest(`/projects/${projectId(project)}`)
+          .then((p) => p.default_branch ?? null)
+          .catch((e) => { defaults.delete(project); throw e; }));
+      }
+      return defaults.get(project);
+    },
     async branches(project, days) {
       const key = `${project}#${days}`;
       const hit = cache.get(key);
@@ -61,22 +71,29 @@ export async function expandActiveBranches(lanes, resolver) {
     if (lane.group) set.group = lane.group;
     branchSets.push(set);
     let branches;
+    let defaultBranch;
     try {
-      branches = await resolver.branches(lane.project, lane.ref.days);
+      [branches, defaultBranch] = await Promise.all([
+        resolver.branches(lane.project, lane.ref.days),
+        resolver.defaultBranch(lane.project),
+      ]);
     } catch (e) {
       if (e instanceof GitlabAuthError) throw e;
       set.error = e.message;
       if (e.retryAfterSec) set.retryAfterSec = e.retryAfterSec;
       continue;
     }
+    set.defaultBranch = defaultBranch;
     const excluded = lane.ref.excluded ?? [];
-    for (const branch of branches) {
+    // The default branch always comes first; the others keep the newest-first order of GitLab.
+    const ordered = [...branches].sort((a, b) => (b === defaultBranch) - (a === defaultBranch));
+    for (const branch of ordered) {
       if (excluded.includes(branch)) continue;
       out.push({
         ...lane,
         id: branchLaneId(lane.id, branch),
         ref: { type: 'branch', name: branch },
-        parent: { id: lane.id, project: lane.project, ref: lane.ref, ...(lane.group ? { group: lane.group } : {}) },
+        parent: { id: lane.id, project: lane.project, ref: lane.ref, defaultBranch, ...(lane.group ? { group: lane.group } : {}) },
       });
       set.count += 1;
     }

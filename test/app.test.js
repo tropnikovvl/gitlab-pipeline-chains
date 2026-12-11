@@ -489,6 +489,7 @@ test('a request with a foreign Host header is refused', async (t) => {
 
 // group/backend with active branches main and feature/x; both map to the standard chain fixture.
 const branchRest = (p, q) => {
+  if (p === '/projects/group%2Fbackend') return { default_branch: 'main' };
   if (p === '/projects/group%2Fbackend/pipelines' && q?.scope === 'branches') {
     return [{ ref: 'main' }, { ref: 'feature/x' }];
   }

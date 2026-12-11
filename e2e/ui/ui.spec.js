@@ -204,6 +204,19 @@ test('all active branches: a project header with a lane per branch; a branch hid
   assert.deepEqual(await block(), { head: 'last 3 days · 2 branches', lanes: ['✓ main', '✓ develop'] });
   assert.deepEqual((await server.readWatches())[1].ref, { type: 'active-branches', days: 3 });
 
+  // Sorted by name, develop would come before main; the default branch main stays on top.
+  await page.eval(() => {
+    const select = document.getElementById('sort');
+    select.value = 'name';
+    select.dispatchEvent(new Event('change'));
+  });
+  assert.deepEqual((await block()).lanes, ['✓ main', '✓ develop']);
+  await page.eval(() => {
+    const select = document.getElementById('sort');
+    select.value = 'added';
+    select.dispatchEvent(new Event('change'));
+  });
+
   await page.eval(() => [...[...document.querySelectorAll('.branch-block .lane')][1].querySelectorAll('button')].find((b) => b.textContent === 'hide').click());
   await page.waitFor(() => document.querySelectorAll('.branch-block .lane').length === 1);
   assert.deepEqual((await server.readWatches())[1].ref.excluded, ['develop']);

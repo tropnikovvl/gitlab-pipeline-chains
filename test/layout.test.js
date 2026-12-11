@@ -217,3 +217,9 @@ test('matchesSearch matches a latest-tag watch by the shown tag and by "latest t
   assert.equal(matchesSearch(entry, 'v1.1'), true);
   assert.equal(matchesSearch(entry, 'latest tag'), true);
 });
+
+test('branch lanes of an active-branches project sort by branch name', async () => {
+  const { entrySortKey } = await import('../public/layout.js');
+  const key = entrySortKey({ watch: { project: 'g/app', ref: { type: 'branch', name: 'Develop' }, parent: { id: 'w' } }, chain: null, error: null });
+  assert.equal(key.name, 'develop');
+});
