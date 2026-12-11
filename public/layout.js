@@ -149,3 +149,56 @@ export function buildGroupTree(entries, groupPath) {
 export function treeEntries(node) {
   return [...node.entries, ...node.children.flatMap(treeEntries)];
 }
+
+// ---------- sorting ----------
+
+export const SORT_MODES = ['added', 'newest', 'problems', 'name'];
+
+// rank: 0 failed or broken, 1 running or waiting, 2 everything else.
+const statusRank = (status) => {
+  if (status === 'failed') return 0;
+  if (status === 'running' || status === 'pending' || status === 'created' || status === 'preparing') return 1;
+  return 2;
+};
+
+export function entrySortKey(entry) {
+  const root = entry.chain ? rootPipeline(entry.chain) : null;
+  return {
+    time: root?.createdAt ? Date.parse(root.createdAt) : 0,
+    rank: entry.error ? 0 : statusRank(root?.status),
+    name: entry.watch.project.split('/').pop().toLowerCase(),
+  };
+}
+
+// A group or subgroup sorts by its newest member and its worst status.
+export function groupSortKey(name, entries) {
+  const keys = entries.map(entrySortKey);
+  return {
+    time: Math.max(0, ...keys.map((k) => k.time)),
+    rank: Math.min(2, ...keys.map((k) => k.rank)),
+    name: name.toLowerCase(),
+  };
+}
+
+export function compareSortKeys(mode, a, b) {
+  const byName = a.name.localeCompare(b.name);
+  if (mode === 'newest') return b.time - a.time || byName;
+  if (mode === 'problems') return a.rank - b.rank || b.time - a.time || byName;
+  if (mode === 'name') return byName;
+  return 0;
+}
+
+// "added" keeps the given order; the other modes return a sorted copy.
+export function sortEntries(entries, mode) {
+  if (!SORT_MODES.includes(mode) || mode === 'added') return entries;
+  return [...entries].sort((a, b) => compareSortKeys(mode, entrySortKey(a), entrySortKey(b)));
+}
+
+// Sorts a group tree in place on every level and returns it. "added" keeps the name order.
+export function sortTree(node, mode) {
+  if (mode === 'added' || !SORT_MODES.includes(mode)) return node;
+  node.entries = sortEntries(node.entries, mode);
+  node.children.sort((a, b) => compareSortKeys(mode, groupSortKey(a.name, treeEntries(a)), groupSortKey(b.name, treeEntries(b))));
+  node.children.forEach((c) => sortTree(c, mode));
+  return node;
+}

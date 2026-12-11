@@ -123,3 +123,50 @@ test('buildGroupTree nests subgroups and sorts projects and subgroups by name', 
   assert.equal(tree.children[0].children[0].name, 'inner');
   assert.deepEqual(treeEntries(tree.children[0]).map((x) => x.watch.project), ['top/e2e/backend', 'top/e2e/notify', 'top/e2e/inner/web']);
 });
+
+const sortEntry = (project, status, createdAt, error = null) => ({
+  watch: { id: project, project },
+  chain: status ? { kind: 'pipeline', id: project, project, status, createdAt, stages: [], children: [] } : null,
+  error,
+});
+
+test('sortEntries: added keeps the order, newest, problems and name reorder', async () => {
+  const { sortEntries } = await import('../public/layout.js');
+  const list = [
+    sortEntry('g/old-ok', 'success', '2026-12-01T00:00:00Z'),
+    sortEntry('g/new-ok', 'success', '2026-12-10T00:00:00Z'),
+    sortEntry('g/mid-fail', 'failed', '2026-12-05T00:00:00Z'),
+    sortEntry('g/run', 'running', '2026-12-02T00:00:00Z'),
+    sortEntry('g/broken', null, null, 'Not found in GitLab (404)'),
+  ];
+  const names = (mode) => sortEntries(list, mode).map((e) => e.watch.project);
+  assert.deepEqual(names('added'), ['g/old-ok', 'g/new-ok', 'g/mid-fail', 'g/run', 'g/broken']);
+  assert.deepEqual(names('newest'), ['g/new-ok', 'g/mid-fail', 'g/run', 'g/old-ok', 'g/broken']);
+  assert.deepEqual(names('problems'), ['g/mid-fail', 'g/broken', 'g/run', 'g/new-ok', 'g/old-ok']);
+  assert.deepEqual(names('name'), ['g/broken', 'g/mid-fail', 'g/new-ok', 'g/old-ok', 'g/run']);
+});
+
+test('sortTree orders subgroups by their newest or worst member', async () => {
+  const { buildGroupTree, sortTree } = await import('../public/layout.js');
+  const member = (project, status, createdAt) => ({ ...sortEntry(project, status, createdAt), watch: { id: project, project, group: { path: 'top' } } });
+  const entries = [
+    member('top/a/x', 'success', '2026-12-01T00:00:00Z'),
+    member('top/b/y', 'failed', '2026-11-01T00:00:00Z'),
+    member('top/c/z', 'success', '2026-12-09T00:00:00Z'),
+  ];
+  const order = (mode) => sortTree(buildGroupTree(entries, 'top'), mode).children.map((c) => c.name);
+  assert.deepEqual(order('added'), ['a', 'b', 'c']);
+  assert.deepEqual(order('newest'), ['c', 'a', 'b']);
+  assert.deepEqual(order('problems'), ['b', 'c', 'a']);
+});
+
+test('groupSortKey takes the newest time and the worst status of the members', async () => {
+  const { groupSortKey } = await import('../public/layout.js');
+  const key = groupSortKey('grp', [
+    sortEntry('g/a', 'success', '2026-12-09T00:00:00Z'),
+    sortEntry('g/b', 'failed', '2026-12-01T00:00:00Z'),
+  ]);
+  assert.equal(key.time, Date.parse('2026-12-09T00:00:00Z'));
+  assert.equal(key.rank, 0);
+  assert.equal(key.name, 'grp');
+});

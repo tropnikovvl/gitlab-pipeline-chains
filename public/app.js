@@ -1,4 +1,10 @@
-import { layoutChain, summarizeChain, pipelineNumber, findDuplicates, buildGroupTree, treeEntries } from './layout.js';
+import {
+  layoutChain, summarizeChain, pipelineNumber, findDuplicates, buildGroupTree, treeEntries,
+  SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree,
+} from './layout.js';
+
+// Lane order: a view setting kept in localStorage.
+const sortMode = () => (SORT_MODES.includes(localStorage.getItem('sortMode')) ? localStorage.getItem('sortMode') : 'added');
 
 const DEFAULT_INTERVAL_SEC = 30;
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -350,21 +356,33 @@ function render(entries, groups = lastGroups) {
   }
   const hiddenInGroup = (groupId) => entries.filter((e) => e.watch.group?.id === groupId && duplicates.has(e.watch.id)).length;
 
-  const out = [];
-  const headed = new Set();
-  const lane = (e) => { if (!duplicates.has(e.watch.id)) out.push(renderLane(e, covered.get(e.watch.id))); };
+  const mode = sortMode();
+  // Top level: standalone lanes and groups, in watches.json order or sorted by the chosen mode.
+  const items = [];
   for (const e of entries) {
     const groupId = e.watch.group?.id;
-    if (!groupId) {
-      lane(e);
+    if (!groupId) items.push({ entry: e });
+    else if (!items.some((i) => i.groupId === groupId)) {
+      items.push({ groupId, members: entries.filter((x) => x.watch.group?.id === groupId) });
+    }
+  }
+  for (const g of groups) if (!items.some((i) => i.groupId === g.id)) items.push({ groupId: g.id, members: [] });
+  if (mode !== 'added') {
+    const key = (i) => (i.entry ? entrySortKey(i.entry) : groupSortKey(groups.find((g) => g.id === i.groupId)?.path ?? '', i.members));
+    items.sort((a, b) => compareSortKeys(mode, key(a), key(b)));
+  }
+
+  const out = [];
+  for (const item of items) {
+    if (item.entry) {
+      if (!duplicates.has(item.entry.watch.id)) out.push(renderLane(item.entry, covered.get(item.entry.watch.id)));
       continue;
     }
-    if (headed.has(groupId)) continue;
-    headed.add(groupId);
-    const group = groups.find((g) => g.id === groupId);
-    const groupMembers = entries.filter((x) => x.watch.group?.id === groupId);
-    if (group) out.push(...renderGroupHead(group, hiddenInGroup(groupId), groupMembers));
-    if (isFolded(groupId)) continue;
+    const { groupId, members: groupMembers } = item;
+    const group = groups.find((g) => g.id === groupId) ?? groupMembers[0]?.watch.group;
+    if (!group) continue;
+    out.push(...renderGroupHead(group, hiddenInGroup(groupId), groupMembers));
+    if (isFolded(groupId) || !groupMembers.length) continue;
     // The group as a tree: its own projects first, then each subgroup in a box indented one level.
     // A folded subgroup keeps its header and hides everything under it.
     const drawNode = (node, into) => {
@@ -373,15 +391,13 @@ function render(entries, groups = lastGroups) {
       }
       for (const child of node.children) {
         const members = treeEntries(child);
-        const box = [renderSubgroupHead(group ?? m0.watch.group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
+        const box = [renderSubgroupHead(group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
         if (!isFolded(groupId, child.path)) drawNode(child, box);
         into.push(el('div', { class: 'subgroup' }, ...box));
       }
     };
-    const m0 = groupMembers[0];
-    drawNode(buildGroupTree(groupMembers, m0.watch.group.path), out);
+    drawNode(sortTree(buildGroupTree(groupMembers, group.path), mode), out);
   }
-  for (const g of groups) if (!headed.has(g.id)) out.push(...renderGroupHead(g, 0));
 
   const lanes = $('lanes');
   lanes.replaceChildren(...out);
@@ -582,6 +598,15 @@ function setupForm() {
 
 let timer = null;
 
+function setupSort() {
+  const select = $('sort');
+  select.value = sortMode();
+  select.addEventListener('change', () => {
+    localStorage.setItem('sortMode', select.value);
+    render(lastEntries);
+  });
+}
+
 function setupAutoRefresh() {
   const select = $('interval');
   const saved = localStorage.getItem('refreshSec');
@@ -601,5 +626,6 @@ function setupAutoRefresh() {
 }
 
 setupForm();
+setupSort();
 setupAutoRefresh();
 refresh();
