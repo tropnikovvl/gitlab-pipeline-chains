@@ -203,3 +203,21 @@ export function sortTree(node, mode) {
   node.children.forEach((c) => sortTree(c, mode));
   return node;
 }
+
+// ---------- durations ----------
+
+// 42s, 3m 12s, 1h 4m. Empty for an unknown duration.
+export function formatDuration(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(sec)) return '';
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+// Seconds from start to finish; while it still runs, from start to now. Null before the start.
+export function elapsed(startedAt, finishedAt, now = Date.now()) {
+  if (!startedAt) return null;
+  const end = finishedAt ? Date.parse(finishedAt) : now;
+  return Math.max(0, Math.round((end - Date.parse(startedAt)) / 1000));
+}

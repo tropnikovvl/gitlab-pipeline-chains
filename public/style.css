@@ -55,7 +55,9 @@ input, select {
 .node-head .repo { display: block; font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 18px; }
 .node-head .meta { display: block; font-size: 11px; color: #656d76; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 16px; }
 .stage { height: 14px; line-height: 14px; font-size: 10px; text-transform: uppercase; color: #8c959f; padding: 0 8px; }
-.job { display: block; height: 16px; line-height: 16px; font-size: 11px; padding: 0 8px 0 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job { display: flex; gap: 6px; height: 16px; line-height: 16px; font-size: 11px; padding: 0 8px 0 14px; white-space: nowrap; overflow: hidden; }
+.job .job-name { overflow: hidden; text-overflow: ellipsis; }
+.job .job-time { margin-left: auto; color: #8c959f; font-variant-numeric: tabular-nums; }
 .job.trigger { font-weight: 600; background: var(--trigger-bg); }
 .node.stub { border-style: dashed; color: #656d76; padding: 6px 8px; }
 .node.stub .label { font-weight: 600; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

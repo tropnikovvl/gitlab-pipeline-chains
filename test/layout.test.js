@@ -170,3 +170,19 @@ test('groupSortKey takes the newest time and the worst status of the members', a
   assert.equal(key.rank, 0);
   assert.equal(key.name, 'grp');
 });
+
+test('formatDuration uses s, m s and h m', async () => {
+  const { formatDuration } = await import('../public/layout.js');
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(42.7), '42s');
+  assert.equal(formatDuration(192), '3m 12s');
+  assert.equal(formatDuration(3840), '1h 4m');
+  assert.equal(formatDuration(null), '');
+});
+
+test('elapsed gives finished minus started, or now minus started while running', async () => {
+  const { elapsed } = await import('../public/layout.js');
+  assert.equal(elapsed('2026-12-11T10:00:00Z', '2026-12-11T10:02:05Z'), 125);
+  assert.equal(elapsed('2026-12-11T10:00:00Z', null, Date.parse('2026-12-11T10:00:30Z')), 30);
+  assert.equal(elapsed(null, null), null);
+});

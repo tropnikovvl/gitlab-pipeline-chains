@@ -6,14 +6,14 @@ export const PIPELINE_QUERY = `
 query Pipeline($path: ID!, $iid: ID!, $after: String) {
   project(fullPath: $path) {
     pipeline(iid: $iid) {
-      id iid status ref sha createdAt path source
+      id iid status ref sha createdAt startedAt finishedAt path source
       project { fullPath }
       upstream { iid project { fullPath } }
       stages { nodes { name } }
       jobs(retried: false, first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          name status webPath kind
+          name status webPath kind startedAt finishedAt duration
           detailedStatus { detailsPath }
           stage { name }
           downstreamPipeline { iid project { fullPath } }
@@ -58,6 +58,9 @@ export function normalizePipeline(raw, baseUrl) {
       webUrl: jobPath(j) ? baseUrl + jobPath(j) : null,
       isTrigger,
       childIndex: null,
+      startedAt: j.startedAt ?? null,
+      finishedAt: j.finishedAt ?? null,
+      duration: j.duration ?? null,
     });
     if (isTrigger) {
       triggers.push({
@@ -82,6 +85,8 @@ export function normalizePipeline(raw, baseUrl) {
       sha: raw.sha,
       status: lower(raw.status),
       createdAt: raw.createdAt,
+      startedAt: raw.startedAt ?? null,
+      finishedAt: raw.finishedAt ?? null,
       webUrl: baseUrl + raw.path,
       source: raw.source,
       stages,

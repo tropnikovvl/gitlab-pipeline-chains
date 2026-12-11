@@ -1,6 +1,6 @@
 import {
   layoutChain, summarizeChain, pipelineNumber, findDuplicates, buildGroupTree, treeEntries,
-  SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree,
+  SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree, formatDuration, elapsed,
 } from './layout.js';
 
 // Lane order: a view setting kept in localStorage.
@@ -117,20 +117,38 @@ async function showBusy(watchId, task) {
   }
 }
 
+// Duration of a pipeline or job. While it runs, data-since lets the clock below count up every second.
+function durationEl(item, cls = 'duration') {
+  const running = item.startedAt && !item.finishedAt;
+  return el('span', {
+    class: cls,
+    'data-since': running ? item.startedAt : null,
+    title: item.startedAt ? `started ${new Date(item.startedAt).toLocaleString('en-GB')}` : 'not started',
+  }, item.startedAt ? formatDuration(elapsed(item.startedAt, item.finishedAt)) : (cls === 'duration' ? 'not started' : ''));
+}
+
+setInterval(() => {
+  for (const span of document.querySelectorAll('[data-since]')) {
+    span.textContent = formatDuration(elapsed(span.dataset.since, null));
+  }
+}, 1000);
+
 function renderPipelineNode(node, watchId) {
   const head = el('div', { class: 'node-head' },
     refreshButton(watchId, 'node-refresh', ''),
     // Nodes show the project name; the full path is in the tooltip.
     el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener', title: node.project },
       iconEl(node.status), ` ${node.project.split('/').pop()}`),
-    el('span', { class: 'meta' },
-      `#${pipelineNumber(node)} · ${node.ref} · ${String(node.sha).slice(0, 8)} · ${timeAgo(node.createdAt)}`));
+    // The commit SHA moved to the tooltip to make room for the duration.
+    el('span', { class: 'meta', title: `commit ${node.sha}` },
+      `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
   const body = node.stages.flatMap((stage) => [
     el('div', { class: 'stage' }, stage.name),
     ...stage.jobs.map((job) => el(job.webUrl ? 'a' : 'span', {
       class: `job${job.isTrigger ? ' trigger' : ''}`,
       href: job.webUrl, target: '_blank', rel: 'noopener', title: `${job.name}: ${job.status}`,
-    }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`)),
+    }, el('span', { class: 'job-name' }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`),
+    job.isTrigger ? null : durationEl(job, 'job-time'))),
   ]);
   return [head, ...body];
 }

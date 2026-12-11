@@ -203,3 +203,22 @@ test('triggers follow the order of the rendered job rows, so arrows do not cross
   const { triggers } = normalizePipeline(raw, BASE);
   assert.deepEqual(triggers.map((t) => t.name), ['child-b', 'child-a', 'notify']);
 });
+
+test('nodes and jobs carry start, finish and duration', () => {
+  const raw = pipeline({ project: 'g/a', iid: 1, stages: ['s'], jobs: [{ ...job('build', 's', 'SUCCESS'), startedAt: '2026-12-11T10:00:00Z', finishedAt: '2026-12-11T10:01:00Z', duration: 60 }] });
+  raw.startedAt = '2026-12-11T09:59:50Z';
+  raw.finishedAt = '2026-12-11T10:01:05Z';
+  const { node } = normalizePipeline(raw, BASE);
+  assert.equal(node.startedAt, '2026-12-11T09:59:50Z');
+  assert.equal(node.finishedAt, '2026-12-11T10:01:05Z');
+  assert.deepEqual(
+    [node.stages[0].jobs[0].startedAt, node.stages[0].jobs[0].finishedAt, node.stages[0].jobs[0].duration],
+    ['2026-12-11T10:00:00Z', '2026-12-11T10:01:00Z', 60],
+  );
+});
+
+test('the pipeline query asks for start, finish and duration', async () => {
+  const { PIPELINE_QUERY } = await import('../src/chain.js');
+  assert.match(PIPELINE_QUERY, /id iid status ref sha createdAt startedAt finishedAt path source/);
+  assert.match(PIPELINE_QUERY, /name status webPath kind startedAt finishedAt duration/);
+});
