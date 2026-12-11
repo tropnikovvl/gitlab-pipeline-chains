@@ -28,12 +28,6 @@
 
   <form id="add-form" class="add-form" hidden>
     <input id="add-url" type="url" placeholder="Link to a gitlab.com pipeline, project or group" required>
-    <select id="add-mode">
-      <option value="auto">from the link</option>
-      <option value="branch">branch</option>
-      <option value="latest-tag">latest tag</option>
-    </select>
-    <input id="add-branch" type="text" placeholder="branch name" hidden>
     <button type="submit">Add</button>
     <button id="add-cancel" type="button">Cancel</button>
     <div id="add-error" class="form-error" hidden></div>

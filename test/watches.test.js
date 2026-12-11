@@ -45,3 +45,9 @@ test('readWatches: null entry -> error', async () => {
   await writeFile(p, '[null]');
   await assert.rejects(readWatches(p), /watches\.json: entry 0 /);
 });
+
+test('validateRef accepts a named tag and rejects a tag without a name', async () => {
+  const { validateRef } = await import('../src/watches.js');
+  assert.equal(validateRef({ type: 'tag', name: 'v1' }), null);
+  assert.match(validateRef({ type: 'tag' }), /invalid "ref"/);
+});

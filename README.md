@@ -11,6 +11,7 @@ Each pipeline shows its jobs and their statuses. The page updates every 30 secon
 3. Run `npm start` (Node.js 26 or later, no dependencies).
    For development, run `npm run dev`. Node restarts the server when `server.js` or a file in `src/` changes.
 4. Open http://localhost:3000 and click "+ add". Paste a link to a pipeline, a project or a group. A group link adds every project in the group and its subgroups.
+   A pipeline link watches the branch of that pipeline, or the latest tag if the pipeline ran for a tag. A project link watches the default branch.
 
 The list of watched entries is stored in `watches.json`. You can edit this file by hand.
 

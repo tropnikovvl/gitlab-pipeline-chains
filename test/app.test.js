@@ -5,7 +5,6 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
-import { createTagCache } from '../src/latest-pipeline.js';
 import { GitlabError, GitlabAuthError, GitlabNotFoundError } from '../src/gitlab-client.js';
 import { standardChain, fakeGraphqlClient } from './fixtures/pipelines.js';
 
@@ -23,7 +22,7 @@ async function start({ watches = [], rest, restPage, raw, options = {} } = {}) {
     restPage: async (path, query) => (restPage ? restPage(path, query) : { data: [], nextPage: null }),
   };
   const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
-  const server = http.createServer(createApp({ config, client, tagCache: createTagCache(), publicDir: PUBLIC, ...options }));
+  const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, ...options }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   return { base, close: () => new Promise((r) => server.close(r)) };
@@ -324,4 +323,45 @@ test('GET /api/chains?fresh=1 skips the cache', async (t) => {
   await getChains(s);
   await (await fetch(`${s.base}/api/chains?fresh=1`)).json();
   assert.equal(calls, 2);
+});
+
+const oneWatch = [{ id: 'w1', project: 'g/r', ref: { type: 'branch', name: 'main' } }];
+const patchRef = (s, id, ref) => fetch(`${s.base}/api/watches/${id}`, {
+  method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref }),
+});
+
+test('GET /api/watches/:id/refs lists branches and tags with search', async (t) => {
+  const seen = [];
+  const s = await start({ watches: oneWatch, rest: (path, q) => {
+    seen.push({ path, q });
+    if (path === '/projects/g%2Fr/repository/branches') return [{ name: 'main', default: true }, { name: 'develop', default: false }];
+    if (path === '/projects/g%2Fr/repository/tags') return [{ name: 'v1.1.0' }, { name: 'v1.0.0' }];
+    throw new Error('unexpected ' + path);
+  } });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/api/watches/w1/refs?search=v`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { branches: ['main', 'develop'], tags: ['v1.1.0', 'v1.0.0'], defaultBranch: 'main' });
+  assert.equal(seen[0].q.search, 'v');
+  assert.equal(seen[1].q.order_by, 'updated');
+});
+
+test('PATCH /api/watches/:id changes the ref and the next chains use it', async (t) => {
+  const refs = [];
+  const s = await start({ watches: oneWatch, rest: (path, q) => { refs.push(q?.ref); return [{ iid: 4812 }]; } });
+  t.after(s.close);
+  await getChains(s);
+  const res = await patchRef(s, 'w1', { type: 'tag', name: 'v1.0.0' });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).ref, { type: 'tag', name: 'v1.0.0' });
+  const { entries } = await getChains(s);
+  assert.deepEqual(entries[0].watch.ref, { type: 'tag', name: 'v1.0.0' });
+  assert.deepEqual(refs, ['main', 'v1.0.0']);
+});
+
+test('PATCH with an invalid ref -> 400, unknown watch -> 404', async (t) => {
+  const s = await start({ watches: oneWatch, rest: () => [] });
+  t.after(s.close);
+  assert.equal((await patchRef(s, 'w1', { type: 'branch', name: '' })).status, 400);
+  assert.equal((await patchRef(s, 'nope', { type: 'latest-tag' })).status, 404);
 });

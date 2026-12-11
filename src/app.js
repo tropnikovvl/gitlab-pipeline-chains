@@ -40,7 +40,7 @@ async function readBody(req) {
 
 const RATE_LIMIT_MESSAGE = 'GitLab rate limit reached, waiting before the next request';
 
-export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_000, now = Date.now }) {
+export function createApp({ config, client, publicDir, cacheMs = 20_000, now = Date.now }) {
   const { watchesPath, gitlabUrl } = config;
 
   const MAX_GROUP_PAGES = 50;
@@ -117,6 +117,43 @@ export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_00
     sendJson(res, added.length ? 201 : 200, { added, skipped });
   }
 
+  const REF_LIST_SIZE = 50;
+
+  async function findWatch(id) {
+    const list = await readWatches(watchesPath);
+    const watch = list.find((w) => w.id === id);
+    if (!watch) throw new HttpError(404, 'Watch not found');
+    return { list, watch };
+  }
+
+  // Branches and tags of the watched project for the ref picker. Tags come newest first.
+  async function listRefs(res, id, search) {
+    const { watch } = await findWatch(id);
+    const base = `/projects/${projectId(watch.project)}/repository`;
+    const query = { per_page: REF_LIST_SIZE, search: search || undefined };
+    const [branches, tags] = await Promise.all([
+      client.rest(`${base}/branches`, query),
+      client.rest(`${base}/tags`, { ...query, order_by: 'updated', sort: 'desc' }),
+    ]);
+    sendJson(res, 200, {
+      branches: branches.map((b) => b.name),
+      tags: tags.map((t) => t.name),
+      defaultBranch: branches.find((b) => b.default)?.name ?? null,
+    });
+  }
+
+  async function changeRef(req, res, id) {
+    const body = await readBody(req);
+    const problem = validateRef(body.ref);
+    if (problem) throw new HttpError(400, `Request ${problem}`);
+    const { list, watch } = await findWatch(id);
+    watch.ref = body.ref.type === 'latest-tag' ? { type: 'latest-tag' } : { type: body.ref.type, name: body.ref.name };
+    await writeWatches(watchesPath, list);
+    lastGood.delete(id);
+    invalidate();
+    sendJson(res, 200, watch);
+  }
+
   async function deleteWatch(res, id) {
     const list = await readWatches(watchesPath);
     const rest = list.filter((w) => w.id !== id);
@@ -142,7 +179,7 @@ export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_00
 
   async function chainFor(watch, shared) {
     try {
-      const start = await findLatestPipeline(client, watch, tagCache);
+      const start = await findLatestPipeline(client, watch);
       if (!start) return { watch, chain: null, error: 'No pipelines', viaTriggerToken: false, stale: false };
       const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl, shared);
       const entry = { watch, chain: root, error: null, viaTriggerToken, stale: false };
@@ -212,6 +249,9 @@ export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_00
       if (pathname === '/api/watches' && req.method === 'POST') return await addWatch(req, res);
       const del = pathname.match(/^\/api\/watches\/([^/]+)$/);
       if (del && req.method === 'DELETE') return await deleteWatch(res, decodeURIComponent(del[1]));
+      if (del && req.method === 'PATCH') return await changeRef(req, res, decodeURIComponent(del[1]));
+      const refs = pathname.match(/^\/api\/watches\/([^/]+)\/refs$/);
+      if (refs && req.method === 'GET') return await listRefs(res, decodeURIComponent(refs[1]), searchParams.get('search'));
       if (pathname === '/api/chains' && req.method === 'GET') return await chains(res, searchParams.get('fresh') === '1');
       const one = pathname.match(/^\/api\/chains\/([^/]+)\/refresh$/);
       if (one && req.method === 'POST') return await refreshOne(res, decodeURIComponent(one[1]));

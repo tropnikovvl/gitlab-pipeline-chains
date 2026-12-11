@@ -1,32 +1,6 @@
 import { projectId } from './gitlab-client.js';
 
-const MAX_TAG_PAGES = 50;
-
-export function createTagCache() {
-  return new Map();
-}
-
-export function mergeTagDates(earliest, pipelines) {
-  for (const p of pipelines) {
-    const prev = earliest.get(p.ref);
-    if (prev === undefined || Date.parse(p.created_at) < Date.parse(prev)) {
-      earliest.set(p.ref, p.created_at);
-    }
-  }
-}
-
-export function pickLatestTag(earliest) {
-  let best = null;
-  let bestTime = -Infinity;
-  for (const [tag, date] of earliest) {
-    const t = Date.parse(date);
-    if (t > bestTime) {
-      best = tag;
-      bestTime = t;
-    }
-  }
-  return best;
-}
+const MAX_EVENT_PAGES = 10;
 
 const toRef = (project, p) => (p ? { project, iid: String(p.iid) } : null);
 
@@ -37,36 +11,46 @@ async function latestBranchPipeline(client, project, branch) {
   return toRef(project, list[0]);
 }
 
-async function latestTagPipeline(client, project, tagCache) {
-  let entry = tagCache.get(project);
-  if (!entry) {
-    entry = { complete: false, earliest: new Map() };
-    tagCache.set(project, entry);
-  }
-  const path = `/projects/${projectId(project)}/pipelines`;
-  const query = (page) => ({ scope: 'tags', order_by: 'id', sort: 'desc', per_page: 100, page });
-
-  if (!entry.complete) {
-    let page = 1;
-    for (let i = 0; i < MAX_TAG_PAGES && page; i += 1) {
-      const { data, nextPage } = await client.restPage(path, query(page));
-      mergeTagDates(entry.earliest, data);
-      page = nextPage;
+// The latest tag is the newest tag creation in the project's push events. Pipelines cannot
+// tell this: `scope=tags` returns only the newest pipeline of each tag, and a rerun of an old
+// tag is newer than the first pipeline of a new tag. Tags removed later are skipped.
+async function latestTagName(client, project) {
+  const removed = new Set();
+  let page = 1;
+  for (let i = 0; i < MAX_EVENT_PAGES && page; i += 1) {
+    const { data, nextPage } = await client.restPage(`/projects/${projectId(project)}/events`, {
+      action: 'pushed', per_page: 100, page,
+    });
+    for (const e of data) {
+      const push = e.push_data;
+      if (push?.ref_type !== 'tag') continue;
+      if (push.action === 'removed') removed.add(push.ref);
+      else if (push.action === 'created' && !removed.has(push.ref)) return push.ref;
     }
-    entry.complete = true;
-  } else {
-    const { data } = await client.restPage(path, query(1));
-    mergeTagDates(entry.earliest, data);
+    page = nextPage;
   }
+  // No tag events, for example older than the event retention: use the tag with the newest commit.
+  const tags = await client.rest(`/projects/${projectId(project)}/repository/tags`, {
+    order_by: 'updated', sort: 'desc', per_page: 1,
+  });
+  return tags[0]?.name ?? null;
+}
 
-  const tag = pickLatestTag(entry.earliest);
-  if (tag === null) return null;
-  const list = await client.rest(path, { ref: tag, scope: 'tags', order_by: 'id', sort: 'desc', per_page: 1 });
+async function tagPipeline(client, project, tag) {
+  const list = await client.rest(`/projects/${projectId(project)}/pipelines`, {
+    ref: tag, scope: 'tags', order_by: 'id', sort: 'desc', per_page: 1,
+  });
   return toRef(project, list[0]);
 }
 
-export async function findLatestPipeline(client, watch, tagCache) {
+async function latestTagPipeline(client, project) {
+  const tag = await latestTagName(client, project);
+  return tag === null ? null : tagPipeline(client, project, tag);
+}
+
+export async function findLatestPipeline(client, watch) {
   if (watch.ref.type === 'branch') return latestBranchPipeline(client, watch.project, watch.ref.name);
-  if (watch.ref.type === 'latest-tag') return latestTagPipeline(client, watch.project, tagCache);
+  if (watch.ref.type === 'latest-tag') return latestTagPipeline(client, watch.project);
+  if (watch.ref.type === 'tag') return tagPipeline(client, watch.project, watch.ref.name);
   throw new Error(`Unknown watch type: ${watch.ref.type}`);
 }

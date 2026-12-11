@@ -47,7 +47,7 @@ function setCollapsed(id, value) {
 }
 
 function refLabel(watch) {
-  return watch.ref.type === 'branch' ? watch.ref.name : 'latest tag';
+  return watch.ref.type === 'latest-tag' ? 'latest tag' : watch.ref.name;
 }
 
 function firstPipeline(node) {
@@ -202,7 +202,11 @@ function renderLane(entry) {
     : '';
 
   const head = el('div', { class: 'lane-head' },
-    el('span', { class: `name ${statusClass(status)}` }, `${icon(status)} ${watch.project} / ${refLabel(watch)}`),
+    el('span', { class: `name ${statusClass(status)}` }, `${icon(status)} ${watch.project} /`),
+    el('button', {
+      type: 'button', class: `ref-picker ${statusClass(status)}`, title: 'Choose a branch or tag',
+      onclick: (ev) => openRefPicker(watch, ev.currentTarget),
+    }, `${refLabel(watch)} ▾`),
     el('span', { class: 'muted' }, sumText),
     viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
     stale ? el('span', { class: 'badge' }, 'old data') : null,
@@ -301,27 +305,102 @@ async function load(fresh) {
   }
 }
 
+// ---------- branch and tag picker ----------
+
+// The menu lives in <body>, so a lane re-render during auto refresh does not close it.
+let openMenu = null;
+
+function closeRefPicker() {
+  openMenu?.remove();
+  openMenu = null;
+}
+
+document.addEventListener('click', (ev) => {
+  if (openMenu && !openMenu.contains(ev.target) && !ev.target.closest('.ref-picker')) closeRefPicker();
+});
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeRefPicker(); });
+
+const sameRef = (a, b) => a.type === b.type && (a.name ?? null) === (b.name ?? null);
+
+async function chooseRef(watch, ref) {
+  closeRefPicker();
+  try {
+    const res = await fetch(`/api/watches/${encodeURIComponent(watch.id)}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref }),
+    });
+    if (!res.ok) throw new Error((await res.json()).error);
+  } catch {
+    $('offline').hidden = false;
+    return;
+  }
+  render(lastEntries.map((e) => (e.watch.id === watch.id
+    ? { ...e, watch: { ...e.watch, ref } }
+    : e)));
+  refreshLane(watch.id);
+}
+
+function openRefPicker(watch, anchor) {
+  if (openMenu?.dataset.watch === watch.id) return closeRefPicker();
+  closeRefPicker();
+  const rect = anchor.getBoundingClientRect();
+  const input = el('input', { type: 'search', placeholder: 'Filter branches and tags' });
+  const list = el('div', { class: 'ref-list' }, el('div', { class: 'ref-note' }, 'loading…'));
+  const menu = el('div', {
+    class: 'ref-menu', 'data-watch': watch.id,
+    style: { top: `${rect.bottom + window.scrollY + 4}px`, left: `${rect.left + window.scrollX}px` },
+  }, input, list);
+  document.body.append(menu);
+  openMenu = menu;
+
+  const item = (label, ref) => el('button', {
+    type: 'button', class: `ref-item${sameRef(ref, watch.ref) ? ' current' : ''}`,
+    onclick: () => chooseRef(watch, ref),
+  }, label);
+  const group = (title, names, type) => [
+    el('div', { class: 'ref-group' }, title),
+    ...(names.length ? names.map((n) => item(n, { type, name: n })) : [el('div', { class: 'ref-note' }, 'none found')]),
+  ];
+
+  let seq = 0;
+  const load = async () => {
+    const mine = ++seq;
+    const search = input.value.trim();
+    try {
+      const res = await fetch(`/api/watches/${encodeURIComponent(watch.id)}/refs?search=${encodeURIComponent(search)}`);
+      const data = await res.json();
+      if (mine !== seq || openMenu !== menu) return;
+      if (!res.ok) {
+        list.replaceChildren(el('div', { class: 'ref-note form-error' }, data.error));
+        return;
+      }
+      list.replaceChildren(
+        item('latest tag', { type: 'latest-tag' }),
+        ...group('Branches', data.branches, 'branch'),
+        ...group('Tags', data.tags, 'tag'),
+      );
+    } catch {
+      if (mine === seq) list.replaceChildren(el('div', { class: 'ref-note form-error' }, 'No connection to the server'));
+    }
+  };
+  let timer = null;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(load, 250); });
+  load();
+  input.focus();
+}
+
 // ---------- add form ----------
 
 function setupForm() {
   const form = $('add-form');
-  const mode = $('add-mode');
-  const branch = $('add-branch');
   const errorBox = $('add-error');
-  const close = () => { form.hidden = true; form.reset(); branch.hidden = true; errorBox.hidden = true; };
+  const close = () => { form.hidden = true; form.reset(); errorBox.hidden = true; };
 
   $('add-open').addEventListener('click', () => { form.hidden = false; $('add-url').focus(); });
   $('add-cancel').addEventListener('click', close);
-  mode.addEventListener('change', () => {
-    branch.hidden = mode.value !== 'branch';
-    branch.required = mode.value === 'branch';
-  });
 
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const body = { url: $('add-url').value };
-    if (mode.value === 'branch') body.ref = { type: 'branch', name: branch.value.trim() };
-    if (mode.value === 'latest-tag') body.ref = { type: 'latest-tag' };
     try {
       const res = await fetch('/api/watches', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),

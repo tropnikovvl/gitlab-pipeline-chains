@@ -78,3 +78,18 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .lane.refreshing .spin-icon, .top.refreshing #refresh-all .spin-icon { animation: spin 0.9s linear infinite; }
 .lane .graph, .lane .lane-line { transition: opacity 0.2s; }
 .lane.refreshing .graph, .lane.refreshing .lane-line { opacity: 0.55; }
+
+.ref-picker { font-size: 14px; font-weight: 700; line-height: 20px; padding: 0 6px; background: transparent; border-color: transparent; }
+.ref-picker:hover { background: var(--bg-node); border-color: var(--border); }
+.lane-head .name + .ref-picker { margin-left: -6px; }
+.ref-menu {
+  position: absolute; z-index: 10; width: 280px; background: #fff; border: 1px solid var(--border);
+  border-radius: 6px; box-shadow: 0 8px 24px rgba(31, 35, 40, 0.15); padding: 8px;
+}
+.ref-menu input { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+.ref-list { max-height: 320px; overflow-y: auto; }
+.ref-group { font-size: 11px; text-transform: uppercase; color: #8c959f; padding: 6px 6px 2px; }
+.ref-item { display: block; width: 100%; text-align: left; border: none; background: none; border-radius: 4px; padding: 3px 6px; font-size: 13px; }
+.ref-item:hover { background: var(--bg-node); }
+.ref-item.current { font-weight: 700; color: var(--run); }
+.ref-note { font-size: 12px; color: #656d76; padding: 3px 6px; }

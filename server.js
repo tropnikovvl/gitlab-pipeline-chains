@@ -2,7 +2,6 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './src/config.js';
 import { createGitlabClient } from './src/gitlab-client.js';
-import { createTagCache } from './src/latest-pipeline.js';
 import { createApp } from './src/app.js';
 
 try {
@@ -23,7 +22,6 @@ const client = createGitlabClient({ baseUrl: config.gitlabUrl, token: config.tok
 const app = createApp({
   config,
   client,
-  tagCache: createTagCache(),
   publicDir: fileURLToPath(new URL('./public/', import.meta.url)),
 });
 
