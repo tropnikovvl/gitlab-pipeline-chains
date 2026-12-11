@@ -72,3 +72,9 @@ input, select {
 .node-refresh:hover { border-color: var(--border); background: #fff; }
 .node .node-head { padding-right: 28px; }
 button:disabled { opacity: 0.5; cursor: progress; }
+
+.spin-icon { display: inline-block; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.lane.refreshing .spin-icon, .top.refreshing #refresh-all .spin-icon { animation: spin 0.9s linear infinite; }
+.lane .graph, .lane .lane-line { transition: opacity 0.2s; }
+.lane.refreshing .graph, .lane.refreshing .lane-line { opacity: 0.55; }

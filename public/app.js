@@ -65,12 +65,43 @@ function refreshButton(watchId, cls, label) {
   return el('button', {
     type: 'button', class: cls, title: 'Refresh this chain now',
     onclick: (ev) => refreshLane(watchId, ev.currentTarget),
-  }, label);
+  }, el('span', { class: 'spin-icon' }, '↻'), label);
+}
+
+// ---------- refresh indicator ----------
+
+// Lanes that wait for the server get the class "refreshing": the ↻ icons spin and the graph fades.
+// The indicator appears only after BUSY_DELAY_MS, so fast answers from the server cache do not blink.
+const BUSY_DELAY_MS = 200;
+const busyLanes = new Map();
+let busyAll = 0;
+
+function applyBusy() {
+  document.querySelector('.top').classList.toggle('refreshing', busyAll > 0);
+  for (const lane of document.querySelectorAll('.lane[data-watch]')) {
+    lane.classList.toggle('refreshing', busyAll > 0 || (busyLanes.get(lane.dataset.watch) ?? 0) > 0);
+  }
+}
+
+async function showBusy(watchId, task) {
+  const change = (delta) => {
+    if (watchId === null) busyAll += delta;
+    else busyLanes.set(watchId, (busyLanes.get(watchId) ?? 0) + delta);
+    applyBusy();
+  };
+  let shown = false;
+  const timer = setTimeout(() => { shown = true; change(1); }, BUSY_DELAY_MS);
+  try {
+    return await task();
+  } finally {
+    clearTimeout(timer);
+    if (shown) change(-1);
+  }
 }
 
 function renderPipelineNode(node, watchId) {
   const head = el('div', { class: 'node-head' },
-    refreshButton(watchId, 'node-refresh', '↻'),
+    refreshButton(watchId, 'node-refresh', ''),
     el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener' },
       iconEl(node.status), ` ${node.project}`),
     el('span', { class: 'meta' },
@@ -164,7 +195,7 @@ function renderLane(entry) {
     viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
     stale ? el('span', { class: 'badge' }, 'old data') : null,
     el('span', { class: 'actions' },
-      refreshButton(watch.id, '', '↻ refresh'),
+      refreshButton(watch.id, '', ' refresh'),
       chain ? el('button', {
         type: 'button',
         onclick: () => { setCollapsed(watch.id, !collapsed); render(lastEntries); },
@@ -176,7 +207,7 @@ function renderLane(entry) {
   else if (collapsed) body = el('div', { class: 'lane-line' }, summary.line);
   else body = renderGraph(chain, watch.id);
 
-  return el('section', { class: 'lane' }, head, body);
+  return el('section', { class: 'lane', 'data-watch': watch.id }, head, body);
 }
 
 let lastEntries = [];
@@ -188,6 +219,7 @@ function render(entries) {
   if (!entries.length) {
     lanes.append(el('p', { class: 'muted' }, 'Nothing watched yet. Click "+ add" and paste a pipeline link.'));
   }
+  applyBusy();
 }
 
 function showRateLimit(until) {
@@ -207,7 +239,7 @@ const stamp = () => { $('updated').textContent = `updated ${new Date().toLocaleT
 async function refreshLane(watchId, button) {
   if (button) button.disabled = true;
   try {
-    const res = await fetch(`/api/chains/${encodeURIComponent(watchId)}/refresh`, { method: 'POST' });
+    const res = await showBusy(watchId, () => fetch(`/api/chains/${encodeURIComponent(watchId)}/refresh`, { method: 'POST' }));
     if (res.status === 401 || res.status === 404) return refresh();
     const body = await res.json();
     if (!res.ok) throw new Error(body.error);
@@ -245,7 +277,7 @@ async function refresh(fresh = false, button = null) {
 
 async function load(fresh) {
   try {
-    const res = await fetch(fresh ? '/api/chains?fresh=1' : '/api/chains');
+    const res = await showBusy(null, () => fetch(fresh ? '/api/chains?fresh=1' : '/api/chains'));
     const body = await res.json();
     $('offline').hidden = true;
     const banner = $('auth-banner');
