@@ -98,7 +98,7 @@ test('search filters lanes, shows a count, and Esc clears it', { skip }, async (
 test('sort by name puts the standalone solo/app lane before group top', { skip }, async () => {
   const firstItem = () => page.eval(() => {
     const first = document.querySelector('#lanes').firstElementChild;
-    return first.classList.contains('group-head') ? 'group' : first.querySelector('.name').textContent.trim();
+    return first.classList.contains('group-block') ? 'group' : first.querySelector('.name').textContent.trim();
   });
   assert.equal(await firstItem(), 'group');
   await page.eval(() => {
@@ -248,4 +248,74 @@ test('lanes ▴ in a subgroup header folds only the lanes of that subgroup', { s
     .filter((l) => l.querySelector('.lane-line')).map((l) => l.querySelector('.name').textContent.trim()));
   assert.deepEqual(collapsed, ['✗ backend /', '◐ web /']);
   assert.equal(await page.eval(() => document.querySelectorAll('.subgroup-head').length), 3);
+});
+
+test('the header shows the GitLab request count of the last refresh', { skip }, async () => {
+  const text = await page.eval(() => document.getElementById('updated').textContent);
+  assert.match(text, /^updated \d\d:\d\d:\d\d · \d+ requests$/);
+});
+
+// Counts the /api/chains requests of the page and lets a test hide or show the tab.
+async function watchChainRequests() {
+  await page.eval(() => {
+    window.chainCalls = 0;
+    const real = window.fetch;
+    window.fetch = (url, ...rest) => {
+      if (String(url).startsWith('/api/chains')) window.chainCalls += 1;
+      return real(url, ...rest);
+    };
+    window.setTabVisibility = (state) => {
+      Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+  });
+}
+
+test('a hidden tab does not poll, and a refresh starts at once when it is shown again', { skip, timeout: 30_000 }, async () => {
+  await watchChainRequests();
+  await page.eval(() => {
+    const select = document.getElementById('interval');
+    select.value = '10';
+    select.dispatchEvent(new Event('change'));
+    window.setTabVisibility('hidden');
+  });
+  await new Promise((r) => setTimeout(r, 11_000));
+  assert.equal(await page.eval(() => window.chainCalls), 0);
+  await page.eval(() => window.setTabVisibility('visible'));
+  // The next timer tick is up to 9 s away, so only the visibility handler can start this refresh in 2 s.
+  await page.waitFor(() => window.chainCalls === 1, { timeout: 2000 });
+});
+
+test('a group is one framed block with its header and lanes; a standalone lane stays outside', { skip }, async () => {
+  const view = await page.eval(() => {
+    const blocks = [...document.querySelectorAll('#lanes > .group-block')];
+    const style = blocks[0] && getComputedStyle(blocks[0]);
+    return {
+      blocks: blocks.length,
+      head: blocks[0]?.firstElementChild.classList.contains('group-head'),
+      inside: [...(blocks[0]?.querySelectorAll('.lane .name') ?? [])].map((n) => n.textContent.trim().slice(2)),
+      outside: [...document.querySelectorAll('#lanes > .lane .name')].map((n) => n.textContent.trim().slice(2)),
+      border: style ? parseFloat(style.borderTopWidth) : 0,
+    };
+  });
+  assert.equal(view.blocks, 1);
+  assert.equal(view.head, true);
+  assert.deepEqual(view.inside, ['app /', 'backend /', 'web /', 'gateway /']);
+  assert.deepEqual(view.outside, ['solo/app /']);
+  assert.ok(view.border >= 1, 'the block has a frame');
+});
+
+test('each subgroup is a framed block with its header and lanes, nested in its parent', { skip }, async () => {
+  const view = await page.eval(() => [...document.querySelectorAll('.subgroup')].map((b) => ({
+    name: b.querySelector(':scope > .subgroup-head .subgroup-name').textContent,
+    lanes: [...b.querySelectorAll(':scope > .subgroup-body > .lane .name')].map((n) => n.textContent.trim().slice(2)),
+    parent: b.parentElement.closest('.subgroup')?.querySelector(':scope > .subgroup-head .subgroup-name').textContent ?? null,
+    border: parseFloat(getComputedStyle(b).borderTopWidth),
+  })));
+  assert.deepEqual(view.map((v) => [v.name, v.lanes, v.parent]), [
+    ['e2e', ['backend /'], null],
+    ['inner', ['web /'], 'e2e'],
+    ['refs', ['gateway /'], null],
+  ]);
+  assert.ok(view.every((v) => v.border >= 1), 'every subgroup has a frame');
 });

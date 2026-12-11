@@ -2,19 +2,10 @@ import { projectId } from './gitlab-client.js';
 
 const MAX_EVENT_PAGES = 10;
 
-const toRef = (project, p) => (p ? { project, iid: String(p.iid) } : null);
-
-async function latestBranchPipeline(client, project, branch) {
-  const list = await client.rest(`/projects/${projectId(project)}/pipelines`, {
-    ref: branch, order_by: 'id', sort: 'desc', per_page: 1,
-  });
-  return toRef(project, list[0]);
-}
-
 // The latest tag is the newest tag creation in the project's push events. Pipelines cannot
 // tell this: `scope=tags` returns only the newest pipeline of each tag, and a rerun of an old
 // tag is newer than the first pipeline of a new tag. Tags removed later are skipped.
-async function latestTagName(client, project) {
+export async function latestTagName(client, project) {
   const removed = new Set();
   let page = 1;
   for (let i = 0; i < MAX_EVENT_PAGES && page; i += 1) {
@@ -36,21 +27,22 @@ async function latestTagName(client, project) {
   return tags[0]?.name ?? null;
 }
 
-async function tagPipeline(client, project, tag) {
-  const list = await client.rest(`/projects/${projectId(project)}/pipelines`, {
-    ref: tag, scope: 'tags', order_by: 'id', sort: 'desc', per_page: 1,
-  });
-  return toRef(project, list[0]);
-}
+const TAG_NAME_TTL_MS = 300_000;
 
-async function latestTagPipeline(client, project) {
-  const tag = await latestTagName(client, project);
-  return tag === null ? null : tagPipeline(client, project, tag);
-}
-
-export async function findLatestPipeline(client, watch) {
-  if (watch.ref.type === 'branch') return latestBranchPipeline(client, watch.project, watch.ref.name);
-  if (watch.ref.type === 'latest-tag') return latestTagPipeline(client, watch.project);
-  if (watch.ref.type === 'tag') return tagPipeline(client, watch.project, watch.ref.name);
-  throw new Error(`Unknown watch type: ${watch.ref.type}`);
+// Keeps the latest tag name of each project for ttlMs. A failed read is not kept.
+export function createTagNames({ client, ttlMs = TAG_NAME_TTL_MS, now = Date.now }) {
+  const cache = new Map();
+  return {
+    get(project) {
+      const hit = cache.get(project);
+      if (hit && now() - hit.at < ttlMs) return hit.name;
+      const name = latestTagName(client, project);
+      cache.set(project, { at: now(), name });
+      name.catch(() => { if (cache.get(project)?.name === name) cache.delete(project); });
+      return name;
+    },
+    clear() {
+      cache.clear();
+    },
+  };
 }

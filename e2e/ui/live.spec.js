@@ -1,6 +1,7 @@
 // Live UI tests: the page against the real gitlab.com test suites from e2e/gitlab (chains and refs).
 // Run with `npm run test:ui:live`. Needs GITLAB_TOKEN in .env, the suites set up and run once,
-// and Chrome. One run costs about 40 GitLab API requests.
+// and Chrome. One run costs about 30 GitLab API requests.
+// With E2E_RUN_PIPELINES=1 one test also starts the pipelines of refs/service on gitlab.com.
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,6 +10,8 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { launchBrowser, findChrome } from './browser.js';
 import { createApp } from '../../src/app.js';
 import { createGitlabClient } from '../../src/gitlab-client.js';
@@ -29,6 +32,7 @@ const skip = (!process.env.GITLAB_TOKEN && 'GITLAB_TOKEN is not set')
 
 let browser;
 let server;
+let base;
 let dir;
 let page;
 
@@ -41,15 +45,18 @@ before(async () => {
     { id: 'chains', group: CHAINS },
     { id: 'feature', project: `${REFS}/gateway`, ref: { type: 'branch', name: 'feature/checkout' } },
     { id: 'tag', project: `${REFS}/gateway`, ref: { type: 'latest-tag' } },
+    { id: 'ok', project: `${REFS}/service`, ref: { type: 'branch', name: 'feature/ok' } },
   ]));
   const gitlabUrl = 'https://gitlab.com';
   const client = createGitlabClient({ baseUrl: gitlabUrl, token: process.env.GITLAB_TOKEN });
   const publicDir = fileURLToPath(new URL('../../public/', import.meta.url));
-  server = http.createServer(createApp({ config: { gitlabUrl, watchesPath }, client, publicDir }));
+  // No response cache: every /api/chains request of a test is a real refresh.
+  server = http.createServer(createApp({ config: { gitlabUrl, watchesPath }, client, publicDir, cacheMs: 0 }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://localhost:${server.address().port}`;
   browser = await launchBrowser();
   page = await browser.newPage();
-  await page.goto(`http://localhost:${server.address().port}/`);
+  await page.goto(`${base}/`);
   await page.waitFor(() => document.querySelector('.lane') && !document.getElementById('refresh-all').disabled, { timeout: 60_000 });
 });
 
@@ -107,4 +114,23 @@ test('chains: backend fans out to docs and deploy, the manual trigger to notify 
   assert.deepEqual(l.nodes.slice(0, 1), ['backend main']);
   for (const n of ['docs main', 'deploy main']) assert.ok(l.nodes.includes(n), n);
   assert.ok(l.stubs.some((s) => s.includes('trigger-notify')));
+});
+
+const chains = async () => (await fetch(`${base}/api/chains`)).json();
+
+test('a second refresh costs at most 5 GitLab requests', { skip }, async () => {
+  const first = await chains();
+  const second = await chains();
+  console.log(`GitLab requests: first refresh ${first.stats.gitlabRequests}, second ${second.stats.gitlabRequests}, lanes ${second.entries.length}`);
+  assert.ok(second.stats.gitlabRequests <= 5, `second refresh cost ${second.stats.gitlabRequests}`);
+});
+
+const runPipelines = process.env.E2E_RUN_PIPELINES === '1' ? false : 'set E2E_RUN_PIPELINES=1 to start pipelines on gitlab.com';
+
+test('a new pipeline of service feature/ok is shown after one refresh', { skip: skip || runPipelines, timeout: 120_000 }, async () => {
+  const iidOf = (body) => Number(body.entries.find((e) => e.watch.id === 'ok').chain.iid);
+  const before = iidOf(await chains());
+  const setup = fileURLToPath(new URL('../gitlab/setup.mjs', import.meta.url));
+  await promisify(execFile)(process.execPath, [setup, 'run', 'refs', 'service']);
+  assert.ok(iidOf(await chains()) > before);
 });

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createGitlabClient, projectId,
-  GitlabAuthError, GitlabNotFoundError, GitlabError,
+  GitlabAuthError, GitlabNotFoundError, GitlabError, GitlabComplexityError,
 } from '../src/gitlab-client.js';
 
 function fakeFetch(responses) {
@@ -114,4 +114,35 @@ test('429 carries Retry-After seconds', async () => {
     assert.equal(e.retryAfterSec, 43);
     return true;
   });
+});
+
+test('stats counts every REST and GraphQL call', async () => {
+  const f = fakeFetch(() => ({ body: { data: {} } }));
+  const c = make(f);
+  assert.equal(c.stats().requests, 0);
+  await c.rest('/a');
+  await c.restPage('/b');
+  await c.graphql('q', {});
+  assert.equal(c.stats().requests, 3);
+});
+
+test('stats keeps the last RateLimit headers', async () => {
+  const f = fakeFetch([{ body: [], headers: { 'ratelimit-remaining': '42', 'ratelimit-reset': '1797015600' } }]);
+  const c = make(f);
+  assert.deepEqual(c.stats(), { requests: 0, remaining: null, resetAt: null });
+  await c.rest('/x');
+  assert.deepEqual(c.stats(), { requests: 1, remaining: 42, resetAt: 1797015600000 });
+});
+
+test('graphqlPartial returns the data of good aliases with the errors of bad ones', async () => {
+  const f = fakeFetch([{ body: { data: { a: null, b: { id: 2 } }, errors: [{ message: 'boom', path: ['a'] }] } }]);
+  const out = await make(f).graphqlPartial('q', {});
+  assert.deepEqual(out, { data: { a: null, b: { id: 2 } }, errors: [{ message: 'boom', path: ['a'] }] });
+});
+
+test('graphqlPartial throws GitlabComplexityError on a complexity error, GitlabError without data', async () => {
+  const complex = fakeFetch([{ body: { errors: [{ message: 'Query has complexity of 300, which exceeds max complexity of 250' }] } }]);
+  await assert.rejects(make(complex).graphqlPartial('q', {}), GitlabComplexityError);
+  const broken = fakeFetch([{ body: { errors: [{ message: 'syntax error' }] } }]);
+  await assert.rejects(make(broken).graphqlPartial('q', {}), (e) => e instanceof GitlabError && /syntax error/.test(e.message));
 });

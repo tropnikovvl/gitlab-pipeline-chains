@@ -23,7 +23,7 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `npm run dev` | Starts the server with `node --watch`. Changes in `server.js` and `src/` restart it. `public/` is read on each request. |
 | `npm test` | Runs the unit tests in `test/` |
 | `npm run test:ui` | Runs the UI tests in headless Chrome against a fake GitLab |
-| `npm run test:ui:live` | Runs the UI tests against the gitlab.com test suites. Needs `GITLAB_TOKEN`. |
+| `npm run test:ui:live` | Runs the UI tests against the gitlab.com test suites. Needs `GITLAB_TOKEN`. With `E2E_RUN_PIPELINES=1` it also starts the `refs/service` pipelines and checks that the new one is shown after one refresh. |
 | `node e2e/gitlab/setup.mjs setup <suite>` | Creates or updates a GitLab test suite (`chains` or `refs`) |
 | `node e2e/gitlab/setup.mjs run <suite> [project]` | Starts the pipelines of a suite, or only those of one project |
 
@@ -40,11 +40,13 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `server.js` | Loads `.env`, builds the GitLab client and the app, and listens on 127.0.0.1 |
 | `src/config.js` | Reads the configuration and makes sure that the token is set |
 | `src/gitlab-url.js` | Parses pipeline, project and group links (including `/groups/...`) |
-| `src/gitlab-client.js` | REST and GraphQL client with error classes, a 15 s timeout and `Retry-After` on 429 |
-| `src/latest-pipeline.js` | Finds the latest pipeline of a watch: branch, tag or latest tag |
-| `src/chain.js` | Builds the chain tree through GraphQL (`upstream`, `downstreamPipeline`) |
+| `src/gitlab-client.js` | REST and GraphQL client with error classes, a 15 s timeout, `Retry-After` on 429, and `stats()`: the request count and the last `RateLimit-Remaining` / `RateLimit-Reset` |
+| `src/latest-pipeline.js` | Finds the name of the latest tag of a project and keeps it for 5 min (`createTagNames`) |
+| `src/lookup.js` | Batched GraphQL queries with aliases: `runBatched` (chunks, split on a complexity error), start pipeline lookup of branch and tag lanes, active branches with `rootRef` |
+| `src/chain.js` | Builds the chain tree through GraphQL (`upstream`, `downstreamPipeline`). `createPipelineSource` loads the pipelines of one refresh in batched Probe and Details queries. |
+| `src/pipeline-cache.js` | Full pipelines by `project#iid` with their `updatedAt`, shared by all refreshes; entries unused for 30 min are removed |
 | `src/groups.js` | Expands a group watch into member lanes and caches project lists for 5 min |
-| `src/branches.js` | Expands an active-branches lane into branch lanes, caches branch lists for 30 s and default branches for the process |
+| `src/branches.js` | Expands active-branches lanes into branch lanes with one batched query. Each branch lane carries its start pipeline (`start`). Keeps the last list of each project as a fallback. |
 | `src/watches.js` | Reads `watches.json`, makes sure that every entry is valid, and writes the file atomically |
 | `src/app.js` | HTTP routes, the shared chain cache, the rate limit pause and the write queue |
 | `public/layout.js` | Pure functions used by the page and the tests: layout, summary, duplicates, group tree, sorting, search, durations |
@@ -82,8 +84,10 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `DELETE /api/watches/:id` | Removes a watch. For a group member or subgroup path it adds to `excluded`. |
 | `POST /api/watches/:id/show` | Removes a path from a group's `excluded` |
 | `GET /api/watches/:id/refs?search=` | Branches and tags of a lane's project for the picker |
-| `GET /api/chains[?fresh=1]` | `{ entries, groups, branchSets, rateLimitedUntil }`. `fresh=1` skips the cache and re-reads group and branch lists. |
-| `POST /api/chains/:id/refresh` | Rebuilds one lane now and patches the cached list |
+| `GET /api/chains[?fresh=1]` | `{ entries, groups, branchSets, rateLimitedUntil, stats }`. `fresh=1` skips the cache and the reuse of finished chains, and re-reads group lists and latest tag names. |
+| `POST /api/chains/:id/refresh` | Rebuilds one lane now and patches the cached list. Returns `{ entry, rateLimitedUntil, stats }`. |
+
+`stats.gitlabRequests` is the number of GitLab calls that the response cost, counted per response. A cached response repeats the number of the run that built it. The page shows it in the header as `· N requests`.
 
 The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or `[::1]`, and returns 403 otherwise (DNS rebinding). Changes to `watches.json` run one at a time and are written through a temporary file and a rename.
 
@@ -93,28 +97,45 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - GraphQL returns `null` both for "no link" and for "no access". `source: pipeline` with a null `upstream` is shown as a hidden upstream stub. A successful bridge without a downstream is shown as a no-access stub.
 - Bridge jobs have `webPath: null`. Their link comes from `detailedStatus.detailsPath`.
 - The jobs query uses `retried: false` and is paged with `after`.
-- `pipelines?scope=tags` and `scope=branches` return only the newest pipeline of each tag or branch.
+- `pipelines?scope=tags` and `scope=branches` return only the newest pipeline of each tag or branch. GraphQL `pipelines(scope: BRANCHES, updatedAfter:)` does the same, and `repository { rootRef }` is the default branch.
 - The latest tag comes from push events (`events?action=pushed`, `push_data.ref_type = tag`, `action = created`). Removed tags are skipped. Without events, the tag with the newest commit is used.
 - A job named `pages` makes GitLab add a `pages:deploy` job. Do not use that name in test CI files.
+- One GraphQL query can ask many projects through aliases (`l0: project(...) {...} l1: ...`). It counts as one request. With `graphqlPartial`, an error in one alias (its `path[0]`) keeps the data of the others. A missing project is a null alias.
+- The GraphQL complexity limit with a token is 250. A query over it fails with a "complexity" message, and `runBatched` splits the batch in two. Measured: 20 lookup aliases cost 183, 12 branch aliases cost 219 (20 cost 363), 25 probe aliases cost 28, 4 full pipelines with 100 jobs cost 227.
+- GitLab changes a pipeline's `updatedAt` on a status change of the pipeline. A job change inside a running pipeline probably does not change it. So only a finished pipeline is reused by `updatedAt`. A retry or a new downstream pipeline makes a finished pipeline run again, which changes its status and its `updatedAt`.
+- `pipelines(ref:, first: 1)` gives the newest pipeline of a ref. For a tag lane the query adds `scope: TAGS`, because a branch can have the same name.
 - gitlab.com free plan: 100 API requests per minute per user (`burst_traffic_per_user_free_plan`). It is shared with `glab` and every other client of the token.
 - CI jobs on gitlab.com need an identity-verified account.
 
 ## Server behavior
 
 - `/api/chains` is computed once for all tabs and kept for 20 s. Lanes of one refresh share loaded pipelines.
+- A refresh first finds the start pipeline of every lane in batched lookup queries (`LOOKUP_BATCH` = 20 lanes per query). A latest-tag lane reads its tag name first; the name is kept for 5 min. Active-branches lanes are read in batched branch queries (`BRANCH_BATCH` = 12 projects per query) on every refresh; their branch lanes need no lookup.
+- Finding one lane (lane refresh, ref picker) and a 429 pause reuse the last branch lists and ask GitLab nothing new for them. A failed branch read keeps the last list, and a 429 there still starts the pause.
+- A lane whose GitLab call fails (timeout, 5xx, a failed batch) keeps its last chain with the label "old data". A 404 still shows its error.
+- `stats.gitlabRequests` counts the calls of one response through `AsyncLocalStorage`, so responses that run at the same time do not mix their counts.
+- The state of a lane (`lastGood`, `checks`) is dropped when the lane is gone after a full refresh.
+- `POST /api/chains/:id/refresh` for an active-branches header id returns 404.
+- Before the limit: when the last response says `RateLimit-Remaining` < 20 (`RESERVE`), a refresh builds only running lanes and lanes without a chain until `RateLimit-Reset`. Finished lanes show their last chain as "old data" and cost nothing. Without the headers nothing changes.
+- Measured on 2026-12-11 with the live watches (2 groups, 22 lanes): before batching a refresh cost 61 requests, then 51. After: 16 for the first refresh, 2 for the next (1 lookup, 1 branch query).
 - After a 429 the server stops calling GitLab until `Retry-After`. Lanes then show the last good data with the label "old data".
-- Child pipelines of one node load in parallel. The walk up to the root, job pages and event pages load one after another.
+- Pipelines are cached by `updatedAt`. A refresh probes the finished known pipelines of each lane (its last chain from the same start pipeline) in one batched Probe query (`PROBE_BATCH` = 25). It loads in full, in Details queries (`DETAIL_BATCH` = 4), the new and changed ones and every pipeline in an active status. The start pipeline's `updatedAt` comes from the lookup, so it needs no probe. `fresh=1` and the lane refresh load every pipeline in full.
+- Active statuses (`ACTIVE_STATUSES` in `src/chain.js`): `created`, `waiting_for_resource`, `preparing`, `pending`, `running`, `scheduled`, `canceling`.
+- A finished chain (no pipeline or trigger in an active status) is reused without any probe for 5 min (`FINISHED_RECHECK_MS`), while its start pipeline keeps the same iid and `updatedAt`. `fresh=1` and the lane refresh skip the reuse. A retried child of a finished chain shows up within 5 min.
+- Calls of all lanes in one turn of the event loop go into one batch. Children of one node load together. The walk up to the root, job pages over 100 and event pages load one after another.
 - The chain walk stops at depth 10. A pipeline reached twice gets a `duplicate` stub.
 
 ## Page behavior
 
 - Lanes: one per watch, or per group member, or per active branch. A lane header has the name, the ref picker ▾, a summary, collapse and hide or remove. Graph nodes have a ↻ that refreshes the whole chain of the lane.
+- Each group is one framed block (`.group-block`): a gray header, then its tree in `.group-body`. Standalone lanes stay outside the blocks. Each subgroup is a framed block inside its parent too (`.subgroup` with `.subgroup-head` and `.subgroup-body`).
 - Groups are drawn as an indented tree of subgroups. Groups, subgroups and active-branches projects fold, and show a status summary.
 - "collapse lanes" in the header turns the graphs of all drawn lanes into one-line rows. Groups stay open. "lanes ▴" / "lanes ▾" in a group, subgroup or active-branches header does the same for the lanes under it. "collapse" in those headers hides the lanes completely.
 - Lanes whose chain starts at the same root pipeline are shown once. The kept lane is the one that watches the root project and lists the others ("also covers").
 - Active branches: a project header, then a lane per branch. The default branch is always first.
 - Sort modes: as added, newest first, problems first, name. Sorting works on each level of the tree.
 - Search matches the project, ref, group and every pipeline in the chain. All words must match. Folds are ignored while searching.
+- Auto refresh does not run while the tab is hidden. When the tab is shown again and the last refresh is older than one interval, a refresh starts at once.
 - Refresh buttons are disabled while their request runs. The spinner and the faded graph appear only after 200 ms.
 - Durations come from `startedAt`/`finishedAt`. Running ones count up every second on the page.
 
@@ -122,4 +143,4 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 - Unit tests cover every module in `src/` and `public/layout.js`.
 - UI tests drive the real page. Check that a new UI test can fail: break the feature on purpose, run the test, then restore.
-- Live UI tests expect the `chains` and `refs` suites set up and run once. One run costs about 40 API requests.
+- Live UI tests expect the `chains` and `refs` suites set up and run once. One run costs about 30 API requests. They print the request count of two refreshes and expect the second to cost at most 5.

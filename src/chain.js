@@ -1,16 +1,22 @@
 import { GitlabNotFoundError } from './gitlab-client.js';
+import { runBatched, aliasErrors } from './lookup.js';
 
 const MAX_DEPTH = 10;
 
-export const PIPELINE_QUERY = `
-query Pipeline($path: ID!, $iid: ID!, $after: String) {
-  project(fullPath: $path) {
-    pipeline(iid: $iid) {
-      id iid status ref sha createdAt startedAt finishedAt path source
+// Statuses in which a pipeline or a trigger can still change on its own. `manual` waits for a person.
+export const ACTIVE_STATUSES = new Set(['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'scheduled', 'canceling']);
+
+// Batch sizes, measured on gitlab.com on 2026-12-11 (complexity limit 250 with a token):
+// 25 probe aliases cost 28; 4 full pipelines with 100 jobs cost 227.
+export const PROBE_BATCH = 25;
+export const DETAIL_BATCH = 4;
+
+const pipelineFields = (jobsArgs) => `
+      id iid status ref sha createdAt updatedAt startedAt finishedAt path source
       project { fullPath }
       upstream { iid project { fullPath } }
       stages { nodes { name } }
-      jobs(retried: false, first: 100, after: $after) {
+      jobs(${jobsArgs}) {
         pageInfo { hasNextPage endCursor }
         nodes {
           name status webPath kind startedAt finishedAt duration
@@ -18,7 +24,13 @@ query Pipeline($path: ID!, $iid: ID!, $after: String) {
           stage { name }
           downstreamPipeline { iid project { fullPath } }
         }
-      }
+      }`;
+
+// One pipeline; used for the next pages of jobs over 100.
+export const PIPELINE_QUERY = `
+query Pipeline($path: ID!, $iid: ID!, $after: String) {
+  project(fullPath: $path) {
+    pipeline(iid: $iid) {${pipelineFields('retried: false, first: 100, after: $after')}
     }
   }
 }`;
@@ -97,10 +109,60 @@ export function normalizePipeline(raw, baseUrl) {
   };
 }
 
-async function fetchRaw(client, ref) {
-  const data = await client.graphql(PIPELINE_QUERY, { path: ref.project, iid: ref.iid });
-  const raw = data?.project?.pipeline;
-  if (!raw) return null;
+// refs: [{ project, iid }] -> { query, variables } with aliases `${prefix}0`, ... and $p0, $i0, ...
+function pipelinesQuery(name, prefix, refs, fields, fragment = '') {
+  const params = [];
+  const lines = [];
+  const variables = {};
+  refs.forEach((ref, i) => {
+    params.push(`$p${i}: ID!`, `$i${i}: ID!`);
+    lines.push(`${prefix}${i}: project(fullPath: $p${i}) { pipeline(iid: $i${i}) { ${fields} } }`);
+    variables[`p${i}`] = ref.project;
+    variables[`i${i}`] = ref.iid;
+  });
+  return { query: `query ${name}(${params.join(', ')}) {\n${lines.join('\n')}\n}${fragment}`, variables };
+}
+
+// Reads the result of one alias: its pipeline, null when GitLab has none, or { error }.
+function aliasResults(refs, prefix, data, errors) {
+  const { byIndex, general } = aliasErrors(errors, prefix);
+  const out = new Map();
+  refs.forEach((ref, i) => {
+    const pipeline = data?.[`${prefix}${i}`]?.pipeline ?? null;
+    if (byIndex.has(i)) out.set(ref.key, { error: byIndex.get(i) });
+    else if (!pipeline && general) out.set(ref.key, { error: general });
+    else out.set(ref.key, pipeline);
+  });
+  return out;
+}
+
+const withKeys = (refs) => refs.map((r) => ({ ...r, key: keyOf(r) }));
+
+// The cheap check of known pipelines: Map<key, { iid, status, updatedAt, upstream } | null | { error }>.
+export function probePipelines(client, refs, { batch = PROBE_BATCH } = {}) {
+  return runBatched(withKeys(refs), batch, async (chunk) => {
+    const { query, variables } = pipelinesQuery('Probe', 'q', chunk, 'iid status updatedAt upstream { iid project { fullPath } }');
+    const { data, errors } = await client.graphqlPartial(query, variables);
+    return aliasResults(chunk, 'q', data, errors);
+  });
+}
+
+// Full pipelines with stages and jobs: Map<key, raw | null | { error }>. Jobs over 100 load page by page.
+export function loadDetails(client, refs, { batch = DETAIL_BATCH } = {}) {
+  return runBatched(withKeys(refs), batch, async (chunk) => {
+    const fragment = `\nfragment PipelineFields on Pipeline {${pipelineFields('retried: false, first: 100')}\n}`;
+    const { query, variables } = pipelinesQuery('Details', 'd', chunk, '...PipelineFields', fragment);
+    const { data, errors } = await client.graphqlPartial(query, variables);
+    const out = aliasResults(chunk, 'd', data, errors);
+    await Promise.all(chunk.map(async (ref) => {
+      const raw = out.get(ref.key);
+      if (raw && !raw.error && raw.jobs?.pageInfo?.hasNextPage) out.set(ref.key, await moreJobs(client, ref, raw));
+    }));
+    return out;
+  });
+}
+
+async function moreJobs(client, ref, raw) {
   let jobs = raw.jobs;
   const nodes = [...jobs.nodes];
   while (jobs.pageInfo?.hasNextPage) {
@@ -112,16 +174,86 @@ async function fetchRaw(client, ref) {
   return { ...raw, jobs: { ...raw.jobs, nodes } };
 }
 
-// `cache` can be shared by several chains of one refresh, so a pipeline is loaded once.
-export async function buildChain(client, start, baseUrl, cache = new Map()) {
-  const load = (ref) => {
-    const k = keyOf(ref);
-    if (!cache.has(k)) cache.set(k, fetchRaw(client, ref));
-    return cache.get(k);
-  };
+// Collects calls made in one turn of the event loop and runs them as one batch.
+// run(refs) -> Map<key, value | { error }>
+function batchQueue(run) {
+  let pending = null;
+  return (ref) => new Promise((resolve, reject) => {
+    if (!pending) {
+      pending = [];
+      const batch = pending;
+      setImmediate(async () => {
+        pending = null;
+        let results;
+        try {
+          results = await run(batch.map((b) => b.ref));
+        } catch (e) {
+          for (const b of batch) b.reject(e);
+          return;
+        }
+        for (const b of batch) {
+          const v = results.get(keyOf(b.ref));
+          if (v?.error) b.reject(v.error);
+          else b.resolve(v ?? null);
+        }
+      });
+    }
+    pending.push({ ref, resolve, reject });
+  });
+}
 
-  const startRaw = await load(start);
-  if (!startRaw) throw new GitlabNotFoundError(`Pipeline ${start.project} #${start.iid} not found`);
+// The pipelines of one refresh, shared by all its lanes. get(ref) loads each pipeline once.
+// A finished pipeline in `cache` is probed and reused if its updatedAt did not change.
+// A running one, a new one, or any pipeline with `force`, is loaded in full: GitLab does not
+// change a pipeline's updatedAt for every job change inside a running pipeline.
+// Calls of all lanes in one turn of the event loop go into batched queries.
+// ref.updatedAt, if known (from the start lookup), replaces the probe.
+export function createPipelineSource({ client, cache = null, force = false }) {
+  const memo = new Map();
+  const probe = batchQueue((refs) => probePipelines(client, refs));
+  const details = batchQueue((refs) => loadDetails(client, refs));
+  const loadFull = async (ref, key) => {
+    const raw = await details(ref);
+    if (raw && cache) cache.set(key, { updatedAt: raw.updatedAt, raw });
+    return raw;
+  };
+  return {
+    get(ref) {
+      const key = keyOf(ref);
+      if (!memo.has(key)) {
+        memo.set(key, (async () => {
+          const hit = force ? null : cache?.get(key);
+          if (!hit || ACTIVE_STATUSES.has(lower(hit.raw.status))) return loadFull(ref, key);
+          const updatedAt = ref.updatedAt ?? (await probe(ref))?.updatedAt;
+          if (updatedAt === undefined) return null;
+          return updatedAt === hit.updatedAt ? hit.raw : loadFull(ref, key);
+        })());
+      }
+      return memo.get(key);
+    },
+  };
+}
+
+// Every pipeline of a chain tree, root first. The next build probes them together.
+export function chainRefs(root) {
+  const out = [];
+  const walk = (n) => {
+    if (n.kind === 'pipeline') out.push({ project: n.project, iid: n.iid });
+    n.children?.forEach(walk);
+  };
+  if (root) walk(root);
+  return out;
+}
+
+// `source` is shared by the chains of one refresh, so a pipeline is loaded once.
+// `known` lists the pipelines of this lane's last chain; they are probed in the first batch.
+export async function buildChain(client, start, baseUrl, source = createPipelineSource({ client }), { known = [] } = {}) {
+  const load = (ref) => source.get(ref);
+  // The start goes first, so its updatedAt from the lookup is used in place of a probe.
+  const startPromise = load(start);
+  for (const ref of known) load(ref).catch(() => {});
+
+  const startRaw = await startPromise;  if (!startRaw) throw new GitlabNotFoundError(`Pipeline ${start.project} #${start.iid} not found`);
 
   // Walk up to the root.
   let rootRaw = startRaw;

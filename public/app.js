@@ -560,7 +560,9 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
     const realMembers = groupMembers.filter((m) => !m.placeholder);
     const group = groups.find((g) => g.id === groupId) ?? groupMembers[0]?.watch.group;
     if (!group) continue;
-    out.push(...renderGroupHead(group, hiddenInGroup(groupId), realMembers));
+    // A group is one framed block: its header, then its tree of subgroups and lanes.
+    const block = [...renderGroupHead(group, hiddenInGroup(groupId), realMembers)];
+    out.push(el('div', { class: `group-block${folded(groupId) ? ' folded' : ''}` }, ...block));
     if (folded(groupId) || !groupMembers.length) continue;
     // The group as a tree: its own projects first, then each subgroup in a box indented one level.
     // A folded subgroup keeps its header and hides everything under it.
@@ -568,12 +570,20 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
       drawItems(blockify(node.entries), into);
       for (const child of node.children) {
         const members = treeEntries(child).filter((m) => !m.placeholder);
+        // A subgroup is a framed block too: its header, then its own lanes and subgroups.
         const box = [renderSubgroupHead(group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
-        if (!folded(groupId, child.path)) drawNode(child, box);
-        into.push(el('div', { class: 'subgroup' }, ...box));
+        const subFolded = folded(groupId, child.path);
+        if (!subFolded) {
+          const body = [];
+          drawNode(child, body);
+          box.push(el('div', { class: 'subgroup-body' }, ...body));
+        }
+        into.push(el('div', { class: `subgroup${subFolded ? ' folded' : ''}` }, ...box));
       }
     };
-    drawNode(sortTree(buildGroupTree(groupMembers, group.path), mode), out);
+    const body = [];
+    drawNode(sortTree(buildGroupTree(groupMembers, group.path), mode), body);
+    out.at(-1).append(el('div', { class: 'group-body' }, ...body));
   }
 
   const lanes = $('lanes');
@@ -610,7 +620,11 @@ function showRateLimit(until) {
   }
 }
 
-const stamp = () => { $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}`; };
+// The request count shows how many GitLab API calls the last refresh cost.
+const stamp = (stats) => {
+  const count = stats ? ` · ${stats.gitlabRequests} requests` : '';
+  $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}${count}`;
+};
 
 // Rebuilds one chain on the server, past its cache, and redraws only that lane.
 async function refreshLane(watchId) {
@@ -622,7 +636,7 @@ async function refreshLane(watchId) {
     $('offline').hidden = true;
     render(lastEntries.map((e) => (e.watch.id === watchId ? body.entry : e)));
     showRateLimit(body.rateLimitedUntil);
-    stamp();
+    stamp(body.stats);
   } catch {
     $('offline').hidden = false;
   }
@@ -641,7 +655,10 @@ async function refresh(fresh = false) {
   return inFlight;
 }
 
+let lastRefreshAt = 0;
+
 async function load(fresh) {
+  lastRefreshAt = Date.now();
   try {
     const res = await showBusy(null, () => fetch(fresh ? '/api/chains?fresh=1' : '/api/chains'));
     const body = await res.json();
@@ -660,7 +677,7 @@ async function load(fresh) {
       render(body.entries, body.groups ?? [], body.branchSets ?? []);
       showRateLimit(body.rateLimitedUntil);
     }
-    stamp();
+    stamp(body.stats);
   } catch {
     $('offline').hidden = false;
   }
@@ -827,11 +844,17 @@ function setupAutoRefresh() {
   const saved = localStorage.getItem('refreshSec');
   select.value = saved ?? String(DEFAULT_INTERVAL_SEC);
   if (select.selectedIndex < 0) select.value = String(DEFAULT_INTERVAL_SEC);
+  // A hidden tab does not poll GitLab. A refresh that already runs finishes.
   const schedule = () => {
     clearInterval(timer);
     const sec = Number(select.value);
-    timer = sec > 0 ? setInterval(() => refresh(), sec * 1000) : null;
+    timer = sec > 0 ? setInterval(() => { if (document.visibilityState !== 'hidden') refresh(); }, sec * 1000) : null;
   };
+  // Back in the tab: refresh at once if the last refresh is older than one interval.
+  document.addEventListener('visibilitychange', () => {
+    const sec = Number(select.value);
+    if (document.visibilityState === 'visible' && sec > 0 && Date.now() - lastRefreshAt > sec * 1000) refresh();
+  });
   select.addEventListener('change', () => {
     localStorage.setItem('refreshSec', select.value);
     schedule();

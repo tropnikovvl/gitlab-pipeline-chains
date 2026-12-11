@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildChain, normalizePipeline } from '../src/chain.js';
-import { GitlabNotFoundError } from '../src/gitlab-client.js';
+import { buildChain, normalizePipeline, createPipelineSource, chainRefs, loadDetails } from '../src/chain.js';
+import { createPipelineCache } from '../src/pipeline-cache.js';
+import { GitlabNotFoundError, GitlabError } from '../src/gitlab-client.js';
 import { pipeline, job, link, standardChain, fakeGraphqlClient } from './fixtures/pipelines.js';
 
 const BASE = 'https://gitlab.com';
@@ -84,7 +85,7 @@ test('cycle in upstream links stops without hanging', async () => {
   ]);
   const { root } = await buildChain(c, { project: 'g/a', iid: '1' }, BASE);
   assert.equal(root.kind, 'pipeline');
-  assert.ok(c.calls.length < 10);
+  assert.ok(c.queries.length < 10);
 });
 
 test('depth over 10 -> depth-limit stub', async () => {
@@ -156,42 +157,97 @@ test('upstream link that fails to load -> upstream-hidden stub', async () => {
   assert.equal(root.children[0].project, 'g/a');
 });
 
-test('a shared cache loads each pipeline once across chains', async () => {
+test('chains of one refresh share a source: each pipeline loads once, in one batched query', async () => {
   const c = fakeGraphqlClient(standardChain());
-  const shared = new Map();
+  const source = createPipelineSource({ client: c });
   await Promise.all([
-    buildChain(c, { project: 'group/backend', iid: '4812' }, BASE, shared),
-    buildChain(c, { project: 'group/deploy', iid: '991' }, BASE, shared),
-    buildChain(c, { project: 'group/docs', iid: '207' }, BASE, shared),
+    buildChain(c, { project: 'group/backend', iid: '4812' }, BASE, source),
+    buildChain(c, { project: 'group/deploy', iid: '991' }, BASE, source),
+    buildChain(c, { project: 'group/docs', iid: '207' }, BASE, source),
   ]);
-  assert.equal(c.calls.length, 3);
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Details', 3]]);
 });
 
-test('child pipelines of one node load in parallel, order kept', async () => {
+test('child pipelines of one node load in one batched query, order kept', async () => {
   const children = ['c1', 'c2', 'c3'];
-  const list = [
+  const c = fakeGraphqlClient([
     pipeline({
       project: 'g/root', iid: 1, stages: ['s'],
-      jobs: children.map((c, i) => job(`trg-${c}`, 's', 'SUCCESS', { bridge: true, downstream: link(`g/${c}`, i + 2) })),
+      jobs: children.map((x, i) => job(`trg-${x}`, 's', 'SUCCESS', { bridge: true, downstream: link(`g/${x}`, i + 2) })),
     }),
-    ...children.map((c, i) => pipeline({ project: `g/${c}`, iid: i + 2, source: 'pipeline', upstream: link('g/root', 1), stages: ['s'], jobs: [] })),
-  ];
-  const inner = fakeGraphqlClient(list);
-  let active = 0;
-  let peak = 0;
-  const slow = {
-    async graphql(q, v) {
-      active += 1;
-      peak = Math.max(peak, active);
-      await new Promise((r) => setTimeout(r, 20));
-      active -= 1;
-      return inner.graphql(q, v);
-    },
-  };
-  const { root } = await buildChain(slow, { project: 'g/root', iid: '1' }, BASE);
-  assert.equal(peak, 3);
+    ...children.map((x, i) => pipeline({ project: `g/${x}`, iid: i + 2, source: 'pipeline', upstream: link('g/root', 1), stages: ['s'], jobs: [] })),
+  ]);
+  const { root } = await buildChain(c, { project: 'g/root', iid: '1' }, BASE);
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Details', 1], ['Details', 3]]);
   assert.deepEqual(root.children.map((n) => n.project), ['g/c1', 'g/c2', 'g/c3']);
   assert.deepEqual(root.stages[0].jobs.map((j) => j.childIndex), [0, 1, 2]);
+});
+
+// Builds a chain twice with one cache: the second build knows the pipelines of the first.
+async function buildTwice(list, start, change) {
+  const c = fakeGraphqlClient(list);
+  const cache = createPipelineCache();
+  const first = await buildChain(c, start, BASE, createPipelineSource({ client: c, cache }));
+  change?.(c);
+  c.queries.length = 0;
+  const second = await buildChain(c, start, BASE, createPipelineSource({ client: c, cache }), { known: chainRefs(first.root) });
+  return { c, first, second };
+}
+
+test('a second build of an unchanged chain of 3 costs 1 probe and no detail query', async () => {
+  const { c, second } = await buildTwice(standardChain(), { project: 'group/backend', iid: '4812' });
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Probe', 3]]);
+  assert.deepEqual(second.root.children.map((n) => n.project), ['group/deploy', 'group/docs']);
+});
+
+test('a child with a new updatedAt costs 1 probe and 1 detail query, and shows its new status', async () => {
+  const list = standardChain();
+  const { c, second } = await buildTwice(list, { project: 'group/backend', iid: '4812' }, () => {
+    list[1].status = 'RUNNING';
+    list[1].updatedAt = '2026-12-11T11:00:00Z';
+  });
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Probe', 3], ['Details', 1]]);
+  assert.equal(second.root.children[0].status, 'running');
+});
+
+test('a root changed by a new trigger loads again, and its new child is found and loaded', async () => {
+  const list = standardChain();
+  const { c, second } = await buildTwice(list, { project: 'group/backend', iid: '4812' }, (client) => {
+    list[0].jobs.nodes.push(job('trigger-new', 'deploy', 'SUCCESS', { bridge: true, downstream: link('group/new', 5) }));
+    list[0].updatedAt = '2026-12-11T11:00:00Z';
+    client.add(pipeline({ project: 'group/new', iid: 5, source: 'pipeline', upstream: link('group/backend', 4812), stages: ['s'], jobs: [] }));
+  });
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Probe', 3], ['Details', 1], ['Details', 1]]);
+  assert.deepEqual(second.root.children.map((n) => n.project), ['group/deploy', 'group/docs', 'group/new']);
+});
+
+test('a start pipeline with a known updatedAt needs no probe', async () => {
+  const c = fakeGraphqlClient(standardChain());
+  const cache = createPipelineCache();
+  const start = { project: 'group/backend', iid: '4812', updatedAt: '2026-12-11T10:05:00Z' };
+  await buildChain(c, start, BASE, createPipelineSource({ client: c, cache }));
+  c.queries.length = 0;
+  await buildChain(c, start, BASE, createPipelineSource({ client: c, cache }));
+  // Only the two children are probed; the root's updatedAt came with the start.
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Probe', 2]]);
+});
+
+test('6 changed pipelines load in 2 detail queries (4 + 2)', async () => {
+  const kids = [1, 2, 3, 4, 5, 6];
+  const c = fakeGraphqlClient([
+    pipeline({ project: 'g/root', iid: 1, stages: ['s'], jobs: kids.map((k) => job(`t${k}`, 's', 'SUCCESS', { bridge: true, downstream: link(`g/k${k}`, 10 + k) })) }),
+    ...kids.map((k) => pipeline({ project: `g/k${k}`, iid: 10 + k, source: 'pipeline', upstream: link('g/root', 1), stages: ['s'], jobs: [] })),
+  ]);
+  const { root } = await buildChain(c, { project: 'g/root', iid: '1' }, BASE);
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Details', 1], ['Details', 4], ['Details', 2]]);
+  assert.equal(root.children.length, 6);
+});
+
+test('chainRefs lists every pipeline of a chain tree', async () => {
+  const { root } = await buildChain(fakeGraphqlClient(standardChain()), { project: 'group/backend', iid: '4812' }, BASE);
+  assert.deepEqual(chainRefs(root), [
+    { project: 'group/backend', iid: '4812' }, { project: 'group/deploy', iid: '991' }, { project: 'group/docs', iid: '207' },
+  ]);
 });
 
 test('triggers follow the order of the rendered job rows, so arrows do not cross', () => {
@@ -219,7 +275,7 @@ test('nodes and jobs carry start, finish and duration', () => {
 
 test('the pipeline query asks for start, finish and duration', async () => {
   const { PIPELINE_QUERY } = await import('../src/chain.js');
-  assert.match(PIPELINE_QUERY, /id iid status ref sha createdAt startedAt finishedAt path source/);
+  assert.match(PIPELINE_QUERY, /id iid status ref sha createdAt updatedAt startedAt finishedAt path source/);
   assert.match(PIPELINE_QUERY, /name status webPath kind startedAt finishedAt duration/);
 });
 
@@ -236,4 +292,38 @@ test('a pipeline reached twice is drawn once; the second trigger gets a duplicat
   assert.equal(root.children[1].kind, 'stub');
   assert.equal(root.children[1].reason, 'duplicate');
   assert.equal(root.children[1].label, 'two');
+});
+
+test('a cached running pipeline loads in full every time, even with the same updatedAt', async () => {
+  const list = standardChain();
+  list[1].status = 'RUNNING';
+  const { c, second } = await buildTwice(list, { project: 'group/backend', iid: '4812' }, () => {
+    list[1].jobs.nodes[0].status = 'SUCCESS';
+  });
+  // backend and docs are finished: probed. deploy is running: loaded again without a probe.
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]).sort(), [['Details', 1], ['Probe', 2]]);
+  assert.equal(second.root.children[0].stages[0].jobs[0].status, 'success');
+});
+
+test('a forced source skips the cache and loads every pipeline in full', async () => {
+  const c = fakeGraphqlClient(standardChain());
+  const cache = createPipelineCache();
+  const start = { project: 'group/backend', iid: '4812', updatedAt: '2026-12-11T10:05:00Z' };
+  await buildChain(c, start, BASE, createPipelineSource({ client: c, cache }));
+  c.queries.length = 0;
+  await buildChain(c, start, BASE, createPipelineSource({ client: c, cache, force: true }));
+  assert.deepEqual(c.queries.map((q) => [q.name, q.size]), [['Details', 1], ['Details', 2]]);
+});
+
+test('an alias error in a detail query is a GitlabError of that pipeline only', async () => {
+  const c = fakeGraphqlClient(standardChain());
+  const inner = c.graphqlPartial;
+  c.graphqlPartial = async (q, v) => {
+    const out = await inner(q, v);
+    if (v.p0 === 'group/deploy') return { data: { ...out.data, d0: null }, errors: [{ message: 'boom', path: ['d0'] }] };
+    return out;
+  };
+  const results = await loadDetails(c, [{ project: 'group/deploy', iid: '991' }, { project: 'group/docs', iid: '207' }]);
+  assert.ok(results.get('group/deploy#991').error instanceof GitlabError);
+  assert.equal(results.get('group/docs#207').iid, '207');
 });

@@ -4,8 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { readWatches, writeWatches, validateRef } from './watches.js';
 import { parseGitlabUrl } from './gitlab-url.js';
 import { projectId, GitlabError, GitlabAuthError, GitlabNotFoundError } from './gitlab-client.js';
-import { findLatestPipeline } from './latest-pipeline.js';
-import { buildChain } from './chain.js';
+import { createTagNames } from './latest-pipeline.js';
+import { lookupStarts } from './lookup.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { buildChain, createPipelineSource, chainRefs, ACTIVE_STATUSES } from './chain.js';
+import { createPipelineCache } from './pipeline-cache.js';
 import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
 import { createBranchResolver, expandActiveBranches } from './branches.js';
 
@@ -46,22 +49,63 @@ const hostName = (host = '') => host.replace(/:\d+$/, '').toLowerCase();
 
 const RATE_LIMIT_MESSAGE = 'GitLab rate limit reached, waiting before the next request';
 
-export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now }) {
+// A finished chain whose start pipeline did not change is checked again after this time.
+const FINISHED_RECHECK_MS = 300_000;
+// With fewer GitLab requests left than this, finished lanes wait until RateLimit-Reset.
+const RESERVE = 20;
+// True when no pipeline or trigger of the chain can still change on its own.
+function isFinished(node) {
+  if (ACTIVE_STATUSES.has(node.status)) return false;
+  return (node.children ?? []).every(isFinished);
+}
+
+// Counts the GitLab calls of one response, also when other responses run at the same time:
+// every call adds 1 to the counter of the response it runs for.
+const requestScope = new AsyncLocalStorage();
+
+function countingClient(client) {
+  const counted = { ...client };
+  for (const name of ['rest', 'restPage', 'graphql', 'graphqlPartial']) {
+    if (typeof client[name] !== 'function') continue;
+    counted[name] = (...args) => {
+      const scope = requestScope.getStore();
+      if (scope) scope.requests += 1;
+      return client[name](...args);
+    };
+  }
+  return counted;
+}
+
+// Runs fn and returns [its result, the GitLab calls it made].
+async function countRequests(fn) {
+  const scope = { requests: 0 };
+  const result = await requestScope.run(scope, fn);
+  return [result, scope.requests];
+}
+
+export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now, expose }) {
   const { watchesPath, gitlabUrl } = config;
+  const client = countingClient(rawClient);
   const groupResolver = createGroupResolver({ client, ttlMs: groupTtlMs, now });
 
   // Lanes from watches.json: project watches as they are, group watches expanded to their projects.
   const branchResolver = createBranchResolver({ client, now });
+  const tagNames = createTagNames({ client, now });
+  // Full pipelines by updatedAt, shared by all refreshes: an unchanged pipeline is not loaded again.
+  const pipelineCache = createPipelineCache({ now });
 
   // Lanes from watches.json: groups expand to their projects, active-branches lanes to their branches.
-  async function readLanes() {
+  // preferLast reuses known branch lists, so finding one lane or a 429 pause asks GitLab nothing new.
+  async function readLanes({ preferLast = false } = {}) {
     const { lanes, groups } = await expandWatches(await readWatches(watchesPath), groupResolver);
-    const { lanes: expanded, branchSets } = await expandActiveBranches(lanes, branchResolver);
+    const { lanes: expanded, branchSets } = await expandActiveBranches(lanes, branchResolver, {
+      preferLast: preferLast || now() < blockedUntil,
+    });
     return { lanes: expanded, groups, branchSets };
   }
 
   async function findLane(id) {
-    const { lanes, branchSets } = await readLanes();
+    const { lanes, branchSets } = await readLanes({ preferLast: true });
     // An active-branches lane is not a lane itself after expansion; its branch set stands for it.
     const lane = lanes.find((l) => l.id === id) ?? branchSets.find((b) => b.id === id);
     if (!lane) throw new HttpError(404, 'Watch not found');
@@ -219,22 +263,60 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
   let cached = null;
   let blockedUntil = 0;
   const lastGood = new Map();
+  // Per lane: { startIid, startUpdatedAt, checkedAt, finished } of the last full build.
+  const checks = new Map();
 
   const invalidate = () => { cached = null; };
 
-  function fromLastGood(watch, error) {
+  function fromLastGood({ start: _, ...watch }, error) {
     const prev = lastGood.get(watch.id);
     if (prev) return { ...prev, watch, stale: true };
     return { watch, chain: null, error, viaTriggerToken: false, stale: false };
   }
 
-  async function chainFor(watch, shared) {
+  // Finds the start pipeline of every lane: Map<lane id, { iid, status, updatedAt } | null | { error }>.
+  // A latest-tag lane reads its tag name first. Branch and tag lanes go into batched lookups.
+  async function findStarts(lanes) {
+    const starts = new Map();
+    const items = [];
+    await Promise.all(lanes.map(async (lane) => {
+      // A branch lane of an active-branches lane already knows its start pipeline.
+      if (lane.start) return starts.set(lane.id, lane.start);
+      let ref = lane.ref;
+      if (ref.type === 'latest-tag') {
+        try {
+          const name = await tagNames.get(lane.project);
+          if (name === null) return starts.set(lane.id, null);
+          ref = { type: 'tag', name };
+        } catch (e) {
+          return starts.set(lane.id, { error: e });
+        }
+      }
+      items.push({ key: lane.id, project: lane.project, ref });
+    }));
+    for (const [k, v] of await lookupStarts(client, items)) starts.set(k, v);
+    return starts;
+  }
+
+  // force: the lane refresh button and fresh=1 skip the reuse of a finished chain.
+  async function chainFor(lane, found, shared, { force = false } = {}) {
+    const { start: _, ...watch } = lane;
     try {
-      const start = await findLatestPipeline(client, watch);
-      if (!start) return { watch, chain: null, error: null, empty: true, viaTriggerToken: false, stale: false };
-      const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl, shared);
+      if (found?.error) throw found.error;
+      if (!found) return { watch, chain: null, error: null, empty: true, viaTriggerToken: false, stale: false };
+      const check = checks.get(watch.id);
+      const prev = lastGood.get(watch.id);
+      if (!force && prev && check?.finished && check.startIid === found.iid && check.startUpdatedAt === found.updatedAt
+        && now() - check.checkedAt < FINISHED_RECHECK_MS) {
+        return { ...prev, watch };
+      }
+      const start = { project: watch.project, iid: found.iid, updatedAt: found.updatedAt };
+      // The last chain is worth probing only if it grew from the same start pipeline.
+      const known = check?.startIid === found.iid ? chainRefs(prev?.chain) : [];
+      const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl, shared, { known });
       const entry = { watch, chain: root, error: null, viaTriggerToken, stale: false };
       lastGood.set(watch.id, entry);
+      checks.set(watch.id, { startIid: found.iid, startUpdatedAt: found.updatedAt, checkedAt: now(), finished: isFinished(root) });
       return entry;
     } catch (e) {
       if (e instanceof GitlabAuthError) throw e;
@@ -242,11 +324,26 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
         blockedUntil = Math.max(blockedUntil, now() + (e.retryAfterSec ?? 60) * 1000);
         return fromLastGood(watch, RATE_LIMIT_MESSAGE);
       }
+      // A failed GitLab call (timeout, 5xx) can fail a whole batch of lanes: they keep their last chain.
+      if (e instanceof GitlabError && !(e instanceof GitlabNotFoundError)) return fromLastGood(watch, e.message);
       return { watch, chain: null, error: e.message, viaTriggerToken: false, stale: false };
     }
   }
 
-  async function computeChains() {
+  // Lookup errors stay with their lanes; a 429 or a rejected token of the lookup query reaches chainFor too.
+  async function buildEntries(lanes, shared, options) {
+    const starts = await findStarts(lanes);
+    return Promise.all(lanes.map((w) => chainFor(w, starts.get(w.id), shared, options)));
+  }
+
+  const newSource = (force = false) => createPipelineSource({ client, cache: pipelineCache, force });
+
+  async function computeChains({ force = false } = {}) {
+    const [result, requests] = await countRequests(() => buildAll(force));
+    return { ...result, stats: { gitlabRequests: requests } };
+  }
+
+  async function buildAll(force) {
     const { lanes: list, groups, branchSets } = await readLanes();
     for (const g of [...groups, ...branchSets]) {
       if (g.retryAfterSec) blockedUntil = Math.max(blockedUntil, now() + g.retryAfterSec * 1000);
@@ -255,8 +352,17 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
     if (now() < blockedUntil) {
       entries = list.map((w) => fromLastGood(w, RATE_LIMIT_MESSAGE));
     } else {
-      const shared = new Map();
-      entries = await Promise.all(list.map((w) => chainFor(w, shared)));
+      // Near the rate limit only running lanes and lanes without a chain are built.
+      const { remaining, resetAt } = client.stats();
+      const saving = remaining !== null && remaining !== undefined && remaining < RESERVE && resetAt && now() < resetAt;
+      const waits = (w) => saving && checks.get(w.id)?.finished && lastGood.has(w.id);
+      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force });
+      const byId = new Map(built.map((e) => [e.watch.id, e]));
+      entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
+      pipelineCache.sweep();
+      // Lanes that are gone (removed, hidden, a branch without recent pipelines) drop their state.
+      const ids = new Set(list.map((w) => w.id));
+      for (const map of [lastGood, checks]) for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
     }
     return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
   }
@@ -265,10 +371,10 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
     // A fresh refresh also reads the project lists of groups and the active branches again.
     if (fresh) {
       groupResolver.clear();
-      branchResolver.clear();
+      tagNames.clear();
     }
     if (fresh || !cached || now() - cached.at >= cacheMs) {
-      const promise = computeChains();
+      const promise = computeChains({ force: fresh });
       cached = { at: now(), promise };
       promise.catch(() => { if (cached?.promise === promise) cached = null; });
     }
@@ -277,8 +383,13 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
 
   // Rebuilds one watch now, past the cache, and puts the result into the cached list.
   async function refreshOne(res, id) {
-    const watch = await findLane(id);
-    const entry = now() < blockedUntil ? fromLastGood(watch, RATE_LIMIT_MESSAGE) : await chainFor(watch, new Map());
+    const [entry, requests] = await countRequests(async () => {
+      const watch = await findLane(id);
+      // An active-branches header is not a lane: its branch lanes refresh one by one.
+      if (watch.ref?.type === 'active-branches') throw new HttpError(404, 'Not a lane');
+      if (now() < blockedUntil) return fromLastGood(watch, RATE_LIMIT_MESSAGE);
+      return (await buildEntries([watch], newSource(true), { force: true }))[0];
+    });
     const rateLimitedUntil = now() < blockedUntil ? blockedUntil : null;
     if (cached) {
       const promise = cached.promise.then((r) => ({
@@ -289,7 +400,7 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
       cached = { at: cached.at, promise };
       promise.catch(() => { if (cached?.promise === promise) cached = null; });
     }
-    sendJson(res, 200, { entry, rateLimitedUntil });
+    sendJson(res, 200, { entry, rateLimitedUntil, stats: { gitlabRequests: requests } });
   }
 
   async function serveStatic(res, path) {
@@ -307,6 +418,9 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
     writeQueue = run.catch(() => {});
     return run;
   }
+
+  // Tests read the size of the per-lane state through this hook.
+  if (expose) expose.app = { laneStateSize: () => ({ lastGood: lastGood.size, checks: checks.size }) };
 
   return async (req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://localhost');

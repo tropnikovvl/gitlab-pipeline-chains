@@ -77,17 +77,29 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
 
   // Tests change these to slow GitLab down or to make it reject the token.
   const control = { delayMs: 0, authFail: false };
-  const gql = fakeGraphqlClient(pipelines());
+  const latest = (project, ref) => {
+    if (!LATEST[project]) throw new GitlabNotFoundError();
+    return LATEST[project][ref.name] ?? null;
+  };
+  const branches = (project) => (LATEST[project] ? Object.keys(LATEST[project]).filter((r) => !r.startsWith('v')) : null);
+  const gql = fakeGraphqlClient(pipelines(), { latest, branches });
   const pause = () => new Promise((r) => setTimeout(r, control.delayMs));
+  let requests = 0;
   const guard = async () => {
+    requests += 1;
     await pause();
     if (control.authFail) throw new GitlabAuthError();
   };
 
   const client = {
+    stats: () => ({ requests, remaining: null, resetAt: null }),
     async graphql(query, vars) {
       await guard();
       return gql.graphql(query, vars);
+    },
+    async graphqlPartial(query, vars) {
+      await guard();
+      return gql.graphqlPartial(query, vars);
     },
     async rest(path, query = {}) {
       await guard();
@@ -104,13 +116,6 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
         const ref = Object.keys(latest).find((r) => String(latest[r]) === single[1]);
         if (!ref) throw new GitlabNotFoundError();
         return { id: Number(single[1]), ref, tag: ref.startsWith('v') };
-      }
-      if (rest === '/pipelines' && query.scope === 'branches') {
-        return Object.keys(latest).filter((r) => !r.startsWith('v')).map((ref) => ({ ref }));
-      }
-      if (rest === '/pipelines') {
-        const iid = latest[query.ref ?? 'main'];
-        return iid ? [{ iid }] : [];
       }
       if (rest === '/repository/branches') {
         return Object.keys(latest).filter((r) => !r.startsWith('v')).map((name) => ({ name, default: name === 'main' }));

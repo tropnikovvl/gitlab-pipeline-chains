@@ -1,0 +1,137 @@
+import { GitlabError, GitlabNotFoundError, GitlabComplexityError } from './gitlab-client.js';
+
+// One GraphQL query asks many projects at once through aliases (l0, l1, ...). GitLab counts it
+// as one request against the rate limit. Its complexity limit with a token is 250.
+// Measured on gitlab.com on 2026-12-11 with `queryComplexity { score }`.
+// 20 lookup aliases: complexity 183.
+export const LOOKUP_BATCH = 20;
+
+const notVisible = (project) => new GitlabNotFoundError(`Project ${project} is not found or not visible to the token`);
+const lower = (s) => (s ? String(s).toLowerCase() : 'unknown');
+
+// The alias of an item is its index, so an error path ['l3', ...] belongs to item 3.
+// An error without a path belongs to the query; it explains every alias that came back empty.
+export function aliasErrors(errors, prefix) {
+  const byIndex = new Map();
+  let general = null;
+  for (const e of errors) {
+    const alias = e.path?.[0];
+    if (typeof alias !== 'string') {
+      general ??= new GitlabError(`GraphQL: ${e.message}`);
+      continue;
+    }
+    if (!alias.startsWith(prefix)) continue;
+    const i = Number(alias.slice(prefix.length));
+    if (!byIndex.has(i)) byIndex.set(i, new GitlabError(`GraphQL: ${e.message}`));
+  }
+  return { byIndex, general };
+}
+
+// Runs items in chunks of `size`, all chunks in parallel. A chunk over the complexity limit is
+// split in two and retried, down to one item. Any other failure becomes the error of every item
+// of that chunk, so other chunks still give their results.
+// run(chunk) -> Promise<Map<key, value>>
+export async function runBatched(items, size, run) {
+  const out = new Map();
+  const runChunk = async (chunk) => {
+    try {
+      for (const [k, v] of await run(chunk)) out.set(k, v);
+    } catch (e) {
+      if (e instanceof GitlabComplexityError && chunk.length > 1) {
+        const half = Math.ceil(chunk.length / 2);
+        await Promise.all([runChunk(chunk.slice(0, half)), runChunk(chunk.slice(half))]);
+        return;
+      }
+      for (const item of chunk) out.set(item.key, { error: e });
+    }
+  };
+  const chunks = [];
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+  await Promise.all(chunks.map(runChunk));
+  return out;
+}
+
+// items: [{ key, project, ref: { type: 'branch' | 'tag', name } }]
+export function buildLookupQuery(items) {
+  const params = [];
+  const fields = [];
+  const variables = {};
+  items.forEach((item, i) => {
+    params.push(`$p${i}: ID!`, `$r${i}: String`);
+    // A tag looks only at tag pipelines, like `scope=tags` in REST: a branch can have the same name.
+    const scope = item.ref.type === 'tag' ? ', scope: TAGS' : '';
+    fields.push(`l${i}: project(fullPath: $p${i}) { pipelines(ref: $r${i}${scope}, first: 1) { nodes { iid status updatedAt } } }`);
+    variables[`p${i}`] = item.project;
+    variables[`r${i}`] = item.ref.name;
+  });
+  return { query: `query Lookup(${params.join(', ')}) {\n${fields.join('\n')}\n}`, variables };
+}
+
+// Map<key, { iid, status, updatedAt } | null | { error }>. null: the ref has no pipeline.
+export function parseLookup(items, data, errors = []) {
+  const { byIndex, general } = aliasErrors(errors, 'l');
+  const out = new Map();
+  items.forEach((item, i) => {
+    const project = data?.[`l${i}`];
+    if (byIndex.has(i)) out.set(item.key, { error: byIndex.get(i) });
+    else if (!project) out.set(item.key, { error: general ?? notVisible(item.project) });
+    else {
+      const p = project.pipelines?.nodes?.[0];
+      out.set(item.key, p ? { iid: String(p.iid), status: lower(p.status), updatedAt: p.updatedAt } : null);
+    }
+  });
+  return out;
+}
+
+// The newest pipeline of each item's ref, in ceil(n / batch) queries.
+export function lookupStarts(client, items, { batch = LOOKUP_BATCH } = {}) {
+  return runBatched(items, batch, async (chunk) => {
+    const { query, variables } = buildLookupQuery(chunk);
+    const { data, errors } = await client.graphqlPartial(query, variables);
+    return parseLookup(chunk, data, errors);
+  });
+}
+
+// 12 branch aliases: complexity 219 (20 aliases: 363, over the limit).
+export const BRANCH_BATCH = 12;
+
+// items: [{ key, project, days }]
+export function buildBranchesQuery(items, now = Date.now()) {
+  const params = [];
+  const fields = [];
+  const variables = {};
+  items.forEach((item, i) => {
+    params.push(`$p${i}: ID!`, `$u${i}: Time`);
+    // scope: BRANCHES gives the newest pipeline of each branch.
+    fields.push(`b${i}: project(fullPath: $p${i}) { repository { rootRef } pipelines(scope: BRANCHES, updatedAfter: $u${i}, first: 100) { nodes { iid ref status updatedAt } } }`);
+    variables[`p${i}`] = item.project;
+    variables[`u${i}`] = new Date(now - item.days * 86_400_000).toISOString();
+  });
+  return { query: `query Branches(${params.join(', ')}) {\n${fields.join('\n')}\n}`, variables };
+}
+
+// Map<key, { defaultBranch, branches: [{ name, iid, status, updatedAt }] } | { error }>.
+// Branches come newest first.
+export function parseBranches(items, data, errors = []) {
+  const { byIndex, general } = aliasErrors(errors, 'b');
+  const out = new Map();
+  items.forEach((item, i) => {
+    const project = data?.[`b${i}`];
+    if (byIndex.has(i)) return out.set(item.key, { error: byIndex.get(i) });
+    if (!project) return out.set(item.key, { error: general ?? notVisible(item.project) });
+    const branches = (project.pipelines?.nodes ?? [])
+      .map((p) => ({ name: p.ref, iid: String(p.iid), status: lower(p.status), updatedAt: p.updatedAt }))
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    out.set(item.key, { defaultBranch: project.repository?.rootRef ?? null, branches });
+  });
+  return out;
+}
+
+// Active branches, their newest pipelines and the default branch of every project, in batches.
+export function lookupBranches(client, items, { batch = BRANCH_BATCH, now = Date.now() } = {}) {
+  return runBatched(items, batch, async (chunk) => {
+    const { query, variables } = buildBranchesQuery(chunk, now);
+    const { data, errors } = await client.graphqlPartial(query, variables);
+    return parseBranches(chunk, data, errors);
+  });
+}

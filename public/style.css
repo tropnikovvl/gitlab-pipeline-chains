@@ -96,7 +96,14 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .ref-item.current { font-weight: 700; color: var(--run); }
 .ref-note { font-size: 12px; color: #656d76; padding: 3px 6px; }
 
-.group-head { display: flex; gap: 10px; align-items: center; margin-top: 18px; padding: 8px 10px; background: var(--bg-node); border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+/* A group is a framed block, so the lanes of two groups never run into each other. */
+.group-block { margin-top: 24px; border: 1px solid #afb8c1; border-left: 4px solid #57606a; border-radius: 8px; background: #fff; box-shadow: 0 1px 3px rgba(31, 35, 40, 0.08); }
+.group-block + .group-block { margin-top: 32px; }
+.group-head { display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: #eaeef2; border-bottom: 1px solid #afb8c1; border-radius: 4px 7px 0 0; font-size: 13px; }
+.group-block.folded .group-head { border-bottom: 0; border-radius: 4px 7px 7px 4px; }
+.group-body { padding: 0 12px 8px; }
+.group-body .lane:last-child { border-bottom: 0; }
+.group-block + .lane, .group-block + .branch-block { margin-top: 16px; }
 .group-head .group-name { font-weight: 700; font-size: 14px; }
 .group-head .actions { margin-left: auto; }
 .group-head .actions button { font-size: 12px; line-height: 18px; padding: 3px 10px; }
@@ -110,7 +117,12 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .group-head .actions { display: flex; gap: 6px; }
 .member-status { display: inline-flex; gap: 10px; font-size: 12px; }
 
-.subgroup { margin-left: 22px; }
+/* A subgroup is a framed block inside its parent, one level indented. */
+.subgroup { margin: 14px 0 6px 22px; border: 1px solid #d0d7de; border-left: 3px solid #8c959f; border-radius: 6px; }
+.subgroup + .subgroup { margin-top: 18px; }
+.subgroup > .subgroup-head { margin: 0; padding: 6px 10px; background: #f6f8fa; border-left: 0; border-bottom: 1px solid #d0d7de; border-radius: 0 5px 0 0; }
+.subgroup.folded > .subgroup-head { border-bottom: 0; border-radius: 0 5px 5px 0; }
+.subgroup-body { padding: 0 10px 6px; }
 
 .hidden-list { margin: 4px 0 6px 10px; padding: 6px 10px; border: 1px dashed var(--border); border-radius: 6px; font-size: 13px; }
 .hidden-item { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 2px 0; }

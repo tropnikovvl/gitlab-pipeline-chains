@@ -6,20 +6,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
 import { GitlabError, GitlabAuthError, GitlabNotFoundError } from '../src/gitlab-client.js';
-import { standardChain, fakeGraphqlClient } from './fixtures/pipelines.js';
+import { standardChain, fakeGraphqlClient, pipeline } from './fixtures/pipelines.js';
 
 const PUBLIC = new URL('../public/', import.meta.url).pathname;
 
-async function start({ watches = [], rest, restPage, raw, options = {} } = {}) {
+async function start({ watches = [], rest, restPage, raw, branches, pipelines = standardChain(), rateLimit = {}, options = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'app-'));
   const watchesPath = join(dir, 'watches.json');
   if (raw !== undefined) await writeFile(watchesPath, raw);
   else await writeFile(watchesPath, JSON.stringify(watches));
-  const gql = fakeGraphqlClient(standardChain());
+  // Start pipelines come from the `rest` callback of each test, as the REST list of a ref.
+  const latest = async (project, ref) => (await rest(`/projects/${encodeURIComponent(project)}/pipelines`, { ref: ref.name }))[0]?.iid ?? null;
+  const gql = fakeGraphqlClient(pipelines, { latest, branches });
+  let requests = 0;
+  // Like a real HTTP call, each answer comes in a later turn of the event loop.
+  const count = (fn) => async (...args) => {
+    requests += 1;
+    await new Promise((r) => setImmediate(r));
+    return fn(...args);
+  };
   const client = {
-    graphql: gql.graphql,
-    rest: async (path, query) => rest(path, query),
-    restPage: async (path, query) => (restPage ? restPage(path, query) : { data: [], nextPage: null }),
+    graphql: count(gql.graphql),
+    graphqlPartial: count(gql.graphqlPartial),
+    rest: count(async (path, query) => rest(path, query)),
+    restPage: count(async (path, query) => (restPage ? restPage(path, query) : { data: [], nextPage: null })),
+    stats: () => ({ requests, remaining: null, resetAt: null, ...rateLimit }),
   };
   const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
   const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, ...options }));
@@ -488,18 +499,15 @@ test('a request with a foreign Host header is refused', async (t) => {
 });
 
 // group/backend with active branches main and feature/x; both map to the standard chain fixture.
-const branchRest = (p, q) => {
-  if (p === '/projects/group%2Fbackend') return { default_branch: 'main' };
-  if (p === '/projects/group%2Fbackend/pipelines' && q?.scope === 'branches') {
-    return [{ ref: 'main' }, { ref: 'feature/x' }];
-  }
+const branchRest = (p) => {
   if (p === '/projects/group%2Fbackend/pipelines') return [{ iid: 4812 }];
   throw new Error('unexpected ' + p);
 };
+const backendBranches = (project) => (project === 'group/backend' ? ['main', 'feature/x'] : null);
 const activeWatch = [{ id: 'w1', project: 'group/backend', ref: { type: 'active-branches', days: 7 } }];
 
 test('GET /api/chains turns an active-branches watch into branch lanes and a branch set', async (t) => {
-  const s = await start({ watches: activeWatch, rest: branchRest });
+  const s = await start({ watches: activeWatch, rest: branchRest, branches: backendBranches });
   t.after(s.close);
   const { entries, branchSets } = await getChains(s);
   assert.deepEqual(entries.map((e) => [e.watch.id, e.watch.ref.name]), [['w1 main', 'main'], ['w1 feature/x', 'feature/x']]);
@@ -509,7 +517,7 @@ test('GET /api/chains turns an active-branches watch into branch lanes and a bra
 });
 
 test('PATCH with an excluded branch hides that branch lane; refresh works for a branch lane', async (t) => {
-  const s = await start({ watches: activeWatch, rest: branchRest });
+  const s = await start({ watches: activeWatch, rest: branchRest, branches: backendBranches });
   t.after(s.close);
   const res = await patchRef(s, 'w1', { type: 'active-branches', days: 7, excluded: ['feature/x'] });
   assert.equal(res.status, 200);
@@ -524,7 +532,7 @@ test('the ref picker of an active-branches header lists the project refs', async
     if (p === '/projects/group%2Fbackend/repository/branches') return [{ name: 'main', default: true }];
     if (p === '/projects/group%2Fbackend/repository/tags') return [];
     return branchRest(p, q);
-  } });
+  }, branches: backendBranches });
   t.after(s.close);
   const res = await fetch(`${s.base}/api/watches/w1/refs`);
   assert.equal(res.status, 200);
@@ -538,4 +546,217 @@ test('GET /api/chains?fresh=1 also reads the group project list again', async (t
   assert.equal((await getChains(s)).entries.length, 1);
   chainGroupProjects = ['group/backend', 'group/docs'];
   assert.equal((await (await fetch(`${s.base}/api/chains?fresh=1`)).json()).entries.length, 2);
+});
+
+test('GET /api/chains reports the GitLab requests of the refresh', async (t) => {
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
+  t.after(s.close);
+  // 1 lookup, the root, then its 2 children in one batched query.
+  assert.deepEqual((await getChains(s)).stats, { gitlabRequests: 3 });
+  // A cached response repeats the stats of the run that built it.
+  assert.deepEqual((await getChains(s)).stats, { gitlabRequests: 3 });
+  // The lane refresh skips the cache: 1 lookup, then the 3 known pipelines in one detail query.
+  assert.deepEqual((await (await refreshOne(s, 'ok')).json()).stats, { gitlabRequests: 2 });
+});
+
+test('three branch watches find their start pipelines in one lookup query', async (t) => {
+  const three = ['a', 'b', 'c'].map((id) => ({ id, project: 'group/backend', ref: { type: 'branch', name: id } }));
+  const s = await start({ watches: three, rest: () => [{ iid: 4812 }] });
+  t.after(s.close);
+  const { entries, stats } = await getChains(s);
+  assert.deepEqual(entries.map((e) => e.chain.project), ['group/backend', 'group/backend', 'group/backend']);
+  // 1 lookup + 2 batched detail queries of the chain, shared by the three lanes.
+  assert.equal(stats.gitlabRequests, 3);
+});
+
+test('branch lanes take their start pipelines from the branch query, with no lookup', async (t) => {
+  const s = await start({ watches: activeWatch, rest: branchRest, branches: backendBranches });
+  t.after(s.close);
+  const { entries, stats } = await getChains(s);
+  assert.equal(entries[0].watch.start, undefined);
+  // 1 branch query + 2 batched detail queries of the chain.
+  assert.equal(stats.gitlabRequests, 3);
+});
+
+// One lane on group/backend main with a clock the test moves. cacheMs 0: every GET computes.
+async function startClock({ pipelines = standardChain(), iid = () => 4812 } = {}) {
+  const clock = { t: Date.parse('2026-12-11T12:00:00Z') };
+  const s = await start({
+    watches: [twoWatches[1]], pipelines, rest: () => [{ iid: iid() }],
+    options: { cacheMs: 0, now: () => clock.t },
+  });
+  return { s, clock };
+}
+
+test('a finished chain is reused for 5 minutes: a refresh costs only the lookup', async (t) => {
+  const { s, clock } = await startClock();
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 299_000;
+  const second = await getChains(s);
+  assert.equal(second.stats.gitlabRequests, 1);
+  assert.equal(second.entries[0].chain.project, 'group/backend');
+  assert.equal(second.entries[0].stale, false);
+});
+
+test('after 5 minutes a finished chain is probed again', async (t) => {
+  const { s, clock } = await startClock();
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 300_000;
+  // 1 lookup + 1 probe of the 2 children.
+  assert.equal((await getChains(s)).stats.gitlabRequests, 2);
+});
+
+test('a running chain is never reused', async (t) => {
+  const list = standardChain();
+  list[2].status = 'RUNNING';
+  const { s, clock } = await startClock({ pipelines: list });
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 1000;
+  // 1 lookup, 1 probe of the finished deploy, and docs in full because it runs.
+  assert.equal((await getChains(s)).stats.gitlabRequests, 3);
+});
+
+test('a new start pipeline or a changed one ends the reuse at once', async (t) => {
+  const list = standardChain();
+  list.push({ ...list[0], id: 'gid://gitlab/Ci::Pipeline/group/backend/4813', iid: '4813' });
+  let iid = 4812;
+  const { s, clock } = await startClock({ pipelines: list, iid: () => iid });
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 1000;
+  iid = 4813;
+  const next = await getChains(s);
+  assert.ok(next.stats.gitlabRequests > 1);
+  assert.equal(next.entries[0].chain.iid, '4813');
+  clock.t += 1000;
+  list[3].updatedAt = '2026-12-11T11:59:00Z';
+  assert.ok((await getChains(s)).stats.gitlabRequests > 1);
+});
+
+test('fresh=1 and the lane refresh skip the reuse', async (t) => {
+  const { s, clock } = await startClock();
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 1000;
+  // No reuse and no cache: 1 lookup, then the 3 known pipelines in one detail query.
+  assert.equal((await (await fetch(`${s.base}/api/chains?fresh=1`)).json()).stats.gitlabRequests, 2);
+  assert.equal((await (await refreshOne(s, 'ok')).json()).stats.gitlabRequests, 2);
+});
+
+// Lane "ok" has the finished standard chain, lane "run" a running pipeline of its own.
+async function startBudget() {
+  const clock = { t: Date.parse('2026-12-11T12:00:00Z') };
+  const rateLimit = {};
+  const lookups = [];
+  const list = [...standardChain(), pipeline({ project: 'g/run', iid: 1, status: 'RUNNING', stages: ['s'], jobs: [] })];
+  const s = await start({
+    watches: [twoWatches[1], { id: 'run', project: 'g/run', ref: { type: 'branch', name: 'main' } }],
+    pipelines: list, rateLimit,
+    rest: (p) => { lookups.push(p); return [{ iid: p.includes('g%2Frun') ? 1 : 4812 }]; },
+    options: { cacheMs: 0, now: () => clock.t },
+  });
+  return { s, clock, rateLimit, lookups };
+}
+
+test('with fewer than 20 requests left, only running lanes and lanes without a chain are built', async (t) => {
+  const { s, clock, rateLimit, lookups } = await startBudget();
+  t.after(s.close);
+  await getChains(s);
+  Object.assign(rateLimit, { remaining: 10, resetAt: clock.t + 30_000 });
+  lookups.length = 0;
+  const { entries } = await getChains(s);
+  assert.deepEqual(lookups, ['/projects/g%2Frun/pipelines']);
+  assert.equal(entries[0].stale, true);
+  assert.equal(entries[0].chain.project, 'group/backend');
+  assert.equal(entries[1].stale, false);
+});
+
+test('after resetAt all lanes are built again', async (t) => {
+  const { s, clock, rateLimit, lookups } = await startBudget();
+  t.after(s.close);
+  await getChains(s);
+  Object.assign(rateLimit, { remaining: 10, resetAt: clock.t + 30_000 });
+  clock.t += 30_000;
+  lookups.length = 0;
+  const { entries } = await getChains(s);
+  assert.equal(lookups.length, 2);
+  assert.equal(entries[0].stale, false);
+});
+
+test('without RateLimit headers the budget changes nothing', async (t) => {
+  const { s, lookups } = await startBudget();
+  t.after(s.close);
+  await getChains(s);
+  lookups.length = 0;
+  const { entries } = await getChains(s);
+  assert.equal(lookups.length, 2);
+  assert.equal(entries[0].stale, false);
+});
+
+test('a failed lookup keeps the last chain of the lane as old data', async (t) => {
+  let fail = false;
+  const s = await start({ watches: [twoWatches[1]], options: { cacheMs: 0 }, rest: () => {
+    if (fail) throw new GitlabError('GitLab responded 502', 502);
+    return [{ iid: 4812 }];
+  } });
+  t.after(s.close);
+  await getChains(s);
+  fail = true;
+  const [entry] = (await getChains(s)).entries;
+  assert.equal(entry.chain.project, 'group/backend');
+  assert.equal(entry.stale, true);
+});
+
+test('a canceling chain is not reused as finished', async (t) => {
+  const list = standardChain();
+  list[2].status = 'CANCELING';
+  const { s, clock } = await startClock({ pipelines: list });
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 1000;
+  assert.ok((await getChains(s)).stats.gitlabRequests > 1);
+});
+
+test('a new start pipeline does not probe the pipelines of the old chain', async (t) => {
+  const list = [...standardChain(), pipeline({ project: 'group/backend', iid: 4813, stages: ['s'], jobs: [] })];
+  let iid = 4812;
+  const { s, clock } = await startClock({ pipelines: list, iid: () => iid });
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 1000;
+  iid = 4813;
+  // 1 lookup + 1 detail query of the new start, no probe of 4812, 991 and 207.
+  assert.equal((await getChains(s)).stats.gitlabRequests, 2);
+});
+
+test('the request counts of a full refresh and a lane refresh at the same time stay apart', async (t) => {
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
+  t.after(s.close);
+  const [full, one] = await Promise.all([getChains(s), (await refreshOne(s, 'ok')).json()]);
+  assert.equal(full.stats.gitlabRequests, 3);
+  assert.equal(one.stats.gitlabRequests, 3);
+});
+
+test('lane state of a lane that is gone is dropped', async (t) => {
+  const handler = { app: null };
+  const watches = [
+    { id: 'bad', project: 'group/backend', ref: { type: 'branch', name: 'dev' } },
+    twoWatches[1],
+  ];
+  const s = await start({ watches, rest: () => [{ iid: 4812 }], options: { cacheMs: 0, expose: handler } });
+  t.after(s.close);
+  await getChains(s);
+  assert.deepEqual(handler.app.laneStateSize(), { lastGood: 2, checks: 2 });
+  await fetch(`${s.base}/api/watches/bad`, { method: 'DELETE' });
+  await getChains(s);
+  assert.deepEqual(handler.app.laneStateSize(), { lastGood: 1, checks: 1 });
+});
+
+test('a lane refresh of an active-branches header id -> 404', async (t) => {
+  const s = await start({ watches: activeWatch, rest: branchRest, branches: backendBranches });
+  t.after(s.close);
+  assert.equal((await refreshOne(s, 'w1')).status, 404);
 });
