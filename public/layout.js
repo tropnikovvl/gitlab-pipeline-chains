@@ -7,7 +7,8 @@ export const HEADER_H = 44;
 export const STAGE_H = 14;
 export const JOB_H = 16;
 export const STUB_H = 44;
-const EDGE_TARGET_Y = 20;
+// Arrows point at the middle of the target node's header.
+const EDGE_TARGET_Y = HEADER_H / 2;
 
 const jobCount = (node) => node.stages.reduce((n, s) => n + s.jobs.length, 0);
 

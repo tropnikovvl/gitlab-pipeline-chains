@@ -46,7 +46,7 @@ test('siblings do not overlap', () => {
 test('edge starts at trigger job row', () => {
   const l = layoutChain(chain());
   const docs = boxOf(l, 'group/docs');
-  const e = l.edges.find((x) => x.x2 === docs.x && x.y2 === docs.y + 20);
+  const e = l.edges.find((x) => x.x2 === docs.x && x.y2 === docs.y + HEADER_H / 2);
   // trigger-docs: stage headers for build and deploy, 1 job in build, 1 job before it in deploy.
   assert.equal(e.y1, 0 + HEADER_H + 2 * STAGE_H + 2 * JOB_H + JOB_H / 2);
   assert.equal(e.x1, NODE_WIDTH);

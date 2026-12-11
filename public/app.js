@@ -157,13 +157,17 @@ function renderGraph(root, watchId) {
   svg.setAttribute('width', layout.width);
   svg.setAttribute('height', layout.height);
   const defs = document.createElementNS(SVG_NS, 'defs');
-  defs.innerHTML = '<marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">'
-    + '<path d="M0,0 L8,4 L0,8 z" fill="#0969da"/></marker>';
+  // userSpaceOnUse keeps the head at 9 px; with the default units it grows with the stroke width.
+  defs.innerHTML = '<marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" refX="9" refY="4.5" orient="auto">'
+    + '<path d="M0,0 L9,4.5 L0,9 z" fill="#0969da"/></marker>';
   svg.append(defs);
   for (const e of layout.edges) {
-    const mid = (e.x1 + e.x2) / 2;
+    // An S curve that ends in a short straight piece, so the head lies along a horizontal line.
+    const straight = 12;
+    const bendEnd = e.x2 - straight;
+    const mid = (e.x1 + bendEnd) / 2;
     const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', `M${e.x1},${e.y1} C${mid},${e.y1} ${mid},${e.y2} ${e.x2 - 2},${e.y2}`);
+    path.setAttribute('d', `M${e.x1},${e.y1} C${mid},${e.y1} ${mid},${e.y2} ${bendEnd},${e.y2} L${e.x2 - 1},${e.y2}`);
     path.setAttribute('stroke', '#0969da');
     path.setAttribute('stroke-width', '2');
     path.setAttribute('fill', 'none');
