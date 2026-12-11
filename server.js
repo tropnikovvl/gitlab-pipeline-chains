@@ -23,6 +23,7 @@ const app = createApp({
   config,
   client,
   publicDir: fileURLToPath(new URL('./public/', import.meta.url)),
+  cacheMs: config.cacheSec * 1000,
 });
 
 http.createServer(app).listen(config.port, '127.0.0.1', () => {

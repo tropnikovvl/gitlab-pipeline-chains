@@ -355,3 +355,8 @@ test('an error while drawing the page shows its message, not "no connection"', {
   assert.equal(view.offline, false);
   assert.match(view.banner, /^The page failed to draw the data: /);
 });
+
+test('the header tooltip shows the time of each stage of the last refresh', { skip }, async () => {
+  const title = await page.eval(() => document.getElementById('updated').title);
+  assert.match(title, /^groups \d+ ms · branches \d+ ms · lookup \d+ ms · chains \d+ ms · total \d+ ms$/);
+});

@@ -621,9 +621,12 @@ function showRateLimit(until) {
 }
 
 // The request count shows how many GitLab API calls the last refresh cost.
+// The tooltip has the time of each stage of a full refresh, to find a slow one.
 const stamp = (stats) => {
   const count = stats ? ` · ${stats.gitlabRequests} requests` : '';
-  $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}${count}`;
+  const updated = $('updated');
+  updated.textContent = `updated ${new Date().toLocaleTimeString('en-GB')}${count}`;
+  if (stats?.ms) updated.title = Object.entries(stats.ms).map(([stage, ms]) => `${stage} ${ms} ms`).join(' · ');
 };
 
 // Rebuilds one chain on the server, past its cache, and redraws only that lane.

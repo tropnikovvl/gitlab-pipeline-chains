@@ -552,9 +552,10 @@ test('GET /api/chains reports the GitLab requests of the refresh', async (t) => 
   const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
   t.after(s.close);
   // 1 lookup, the root, then its 2 children in one batched query.
-  assert.deepEqual((await getChains(s)).stats, { gitlabRequests: 3 });
+  const first = (await getChains(s)).stats;
+  assert.equal(first.gitlabRequests, 3);
   // A cached response repeats the stats of the run that built it.
-  assert.deepEqual((await getChains(s)).stats, { gitlabRequests: 3 });
+  assert.deepEqual((await getChains(s)).stats, first);
   // The lane refresh skips the cache: 1 lookup, then the 3 known pipelines in one detail query.
   assert.deepEqual((await (await refreshOne(s, 'ok')).json()).stats, { gitlabRequests: 2 });
 });
@@ -759,4 +760,32 @@ test('a lane refresh of an active-branches header id -> 404', async (t) => {
   const s = await start({ watches: activeWatch, rest: branchRest, branches: backendBranches });
   t.after(s.close);
   assert.equal((await refreshOne(s, 'w1')).status, 404);
+});
+
+test('the cache time counts from the end of a refresh, so a slow refresh is reused', async (t) => {
+  const clock = { t: Date.parse('2026-12-11T12:00:00Z') };
+  let lookups = 0;
+  const s = await start({
+    watches: [twoWatches[1]],
+    // Each refresh takes 25 s on the clock, longer than the cache time of 20 s.
+    rest: () => { lookups += 1; clock.t += 25_000; return [{ iid: 4812 }]; },
+    options: { cacheMs: 20_000, now: () => clock.t },
+  });
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 19_000;
+  await getChains(s);
+  assert.equal(lookups, 1);
+  clock.t += 1_000;
+  await getChains(s);
+  assert.equal(lookups, 2);
+});
+
+test('stats give the time of each stage of a refresh in ms', async (t) => {
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
+  t.after(s.close);
+  const { stats } = await getChains(s);
+  assert.deepEqual(Object.keys(stats.ms), ['groups', 'branches', 'lookup', 'chains', 'total']);
+  for (const v of Object.values(stats.ms)) assert.ok(Number.isInteger(v) && v >= 0);
+  assert.ok(stats.ms.total >= stats.ms.chains);
 });

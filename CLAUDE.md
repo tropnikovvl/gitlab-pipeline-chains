@@ -29,7 +29,7 @@ Every change to the code, the data model, the API, the tests or the commands mus
 
 ## Configuration
 
-- `.env`: `GITLAB_TOKEN` (required, scope `read_api`), `GITLAB_URL` (default `https://gitlab.com`), `PORT` (default 3000), `WATCHES_PATH` (default `watches.json`).
+- `.env`: `GITLAB_TOKEN` (required, scope `read_api`), `GITLAB_URL` (default `https://gitlab.com`), `PORT` (default 3000), `WATCHES_PATH` (default `watches.json`), `CACHE_SEC` (default 20, 0 turns the cache off): how long a refresh result is kept for all tabs.
 - `watches.json`: the list of watched entries. It is git-ignored. The server reads it on every request, so manual edits work without a restart.
 - The browser `localStorage` keeps only view settings: folded lanes, groups and subgroups (`collapsed:*`, `folded:*`), the refresh interval (`refreshSec`) and the sort mode (`sortMode`).
 
@@ -87,7 +87,7 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `GET /api/chains[?fresh=1]` | `{ entries, groups, branchSets, rateLimitedUntil, stats }`. `fresh=1` skips the cache and the reuse of finished chains, and re-reads group lists and latest tag names. |
 | `POST /api/chains/:id/refresh` | Rebuilds one lane now and patches the cached list. Returns `{ entry, rateLimitedUntil, stats }`. |
 
-`stats.gitlabRequests` is the number of GitLab calls that the response cost, counted per response. A cached response repeats the number of the run that built it. The page shows it in the header as `· N requests`.
+`stats.gitlabRequests` is the number of GitLab calls that the response cost, counted per response. `stats.ms` of `/api/chains` has the time of each stage: `groups`, `branches`, `lookup`, `chains`, `total`; the header tooltip shows it. A cached response repeats the number of the run that built it. The page shows it in the header as `· N requests`.
 
 The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or `[::1]`, and returns 403 otherwise (DNS rebinding). Changes to `watches.json` run one at a time and are written through a temporary file and a rename.
 
@@ -109,7 +109,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 ## Server behavior
 
-- `/api/chains` is computed once for all tabs and kept for 20 s. Lanes of one refresh share loaded pipelines.
+- `/api/chains` is computed once for all tabs and kept for `CACHE_SEC` (20 s), counted from the end of the refresh. While a refresh runs, all requests wait for it, so a refresh slower than the cache time does not start the next one at once. Lanes of one refresh share loaded pipelines.
 - A refresh first finds the start pipeline of every lane in batched lookup queries (`LOOKUP_BATCH` = 20 lanes per query). A latest-tag lane reads its tag name first; the name is kept for 5 min. Active-branches lanes are read in batched branch queries (`BRANCH_BATCH` = 12 projects per query) on every refresh; their branch lanes need no lookup.
 - Finding one lane (lane refresh, ref picker) and a 429 pause reuse the last branch lists and ask GitLab nothing new for them. A failed branch read keeps the last list, and a 429 there still starts the pause.
 - A lane whose GitLab call fails (timeout, 5xx, a failed batch) keeps its last chain with the label "old data". A 404 still shows its error.

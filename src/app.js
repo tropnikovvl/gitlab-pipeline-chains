@@ -96,11 +96,16 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
 
   // Lanes from watches.json: groups expand to their projects, active-branches lanes to their branches.
   // preferLast reuses known branch lists, so finding one lane or a 429 pause asks GitLab nothing new.
-  async function readLanes({ preferLast = false } = {}) {
+  // timing, if given, gets the ms of the group and the branch stages.
+  async function readLanes({ preferLast = false, timing = null } = {}) {
+    let t = performance.now();
     const { lanes, groups } = await expandWatches(await readWatches(watchesPath), groupResolver);
+    if (timing) timing.groups = performance.now() - t;
+    t = performance.now();
     const { lanes: expanded, branchSets } = await expandActiveBranches(lanes, branchResolver, {
       preferLast: preferLast || now() < blockedUntil,
     });
+    if (timing) timing.branches = performance.now() - t;
     return { lanes: expanded, groups, branchSets };
   }
 
@@ -331,20 +336,30 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   }
 
   // Lookup errors stay with their lanes; a 429 or a rejected token of the lookup query reaches chainFor too.
-  async function buildEntries(lanes, shared, options) {
+  async function buildEntries(lanes, shared, options, timing = null) {
+    let t = performance.now();
     const starts = await findStarts(lanes);
-    return Promise.all(lanes.map((w) => chainFor(w, starts.get(w.id), shared, options)));
+    if (timing) timing.lookup = performance.now() - t;
+    t = performance.now();
+    const entries = await Promise.all(lanes.map((w) => chainFor(w, starts.get(w.id), shared, options)));
+    if (timing) timing.chains = performance.now() - t;
+    return entries;
   }
 
   const newSource = (force = false) => createPipelineSource({ client, cache: pipelineCache, force });
 
+  // stats.ms: the time of each stage, so a slow refresh shows where the time goes.
   async function computeChains({ force = false } = {}) {
-    const [result, requests] = await countRequests(() => buildAll(force));
-    return { ...result, stats: { gitlabRequests: requests } };
+    const timing = { groups: 0, branches: 0, lookup: 0, chains: 0, total: 0 };
+    const t = performance.now();
+    const [result, requests] = await countRequests(() => buildAll(force, timing));
+    timing.total = performance.now() - t;
+    const ms = Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, Math.round(v)]));
+    return { ...result, stats: { gitlabRequests: requests, ms } };
   }
 
-  async function buildAll(force) {
-    const { lanes: list, groups, branchSets } = await readLanes();
+  async function buildAll(force, timing) {
+    const { lanes: list, groups, branchSets } = await readLanes({ timing });
     for (const g of [...groups, ...branchSets]) {
       if (g.retryAfterSec) blockedUntil = Math.max(blockedUntil, now() + g.retryAfterSec * 1000);
     }
@@ -356,7 +371,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       const { remaining, resetAt } = client.stats();
       const saving = remaining !== null && remaining !== undefined && remaining < RESERVE && resetAt && now() < resetAt;
       const waits = (w) => saving && checks.get(w.id)?.finished && lastGood.has(w.id);
-      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force });
+      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force }, timing);
       const byId = new Map(built.map((e) => [e.watch.id, e]));
       entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
       pipelineCache.sweep();
@@ -373,10 +388,12 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       groupResolver.clear();
       tagNames.clear();
     }
-    if (fresh || !cached || now() - cached.at >= cacheMs) {
+    // The cache time counts from the end of a refresh. While one runs (at is null), all requests wait for it.
+    if (fresh || !cached || (cached.at !== null && now() - cached.at >= cacheMs)) {
       const promise = computeChains({ force: fresh });
-      cached = { at: now(), promise };
-      promise.catch(() => { if (cached?.promise === promise) cached = null; });
+      const entry = { at: null, promise };
+      cached = entry;
+      promise.then(() => { entry.at = now(); }, () => { if (cached === entry) cached = null; });
     }
     sendJson(res, 200, await cached.promise);
   }
@@ -397,8 +414,10 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
         entries: r.entries.map((e) => (e.watch.id === id ? entry : e)),
         rateLimitedUntil,
       }));
-      cached = { at: cached.at, promise };
-      promise.catch(() => { if (cached?.promise === promise) cached = null; });
+      // The same cache entry gets the patched list, so its time keeps counting from the refresh.
+      const kept = cached;
+      kept.promise = promise;
+      promise.catch(() => { if (cached === kept) cached = null; });
     }
     sendJson(res, 200, { entry, rateLimitedUntil, stats: { gitlabRequests: requests } });
   }
