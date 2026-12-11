@@ -11,10 +11,20 @@
 }
 [hidden] { display: none !important; }
 body { margin: 0; padding: 0 16px 32px; }
-button { font: inherit; cursor: pointer; }
+button {
+  font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; color: inherit;
+  background: var(--bg-node); border: 1px solid var(--border); border-radius: 6px; padding: 4px 12px;
+}
+button:hover { background: #eaeef2; }
+button[type="submit"] { background: var(--run); border-color: var(--run); color: #fff; }
+button[type="submit"]:hover { background: #0860c4; }
+input, select {
+  font: inherit; font-size: 13px; line-height: 20px; color: inherit;
+  border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; background: #fff;
+}
 .muted { color: #656d76; }
 
-.top { display: flex; gap: 8px; align-items: baseline; padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+.top { display: flex; gap: 8px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
 .top .title { font-weight: 700; font-size: 16px; }
 .top #add-open { margin-left: auto; }
 .offline { color: var(--fail); font-weight: 600; }
@@ -26,10 +36,10 @@ button { font: inherit; cursor: pointer; }
 .auth-banner { margin: 12px 0; padding: 12px; background: var(--fail); color: #fff; font-weight: 600; border-radius: 6px; }
 
 .lane { border-bottom: 1px dashed var(--border); padding: 10px 0; }
-.lane-head { display: flex; gap: 10px; align-items: baseline; font-size: 13px; margin-bottom: 8px; }
+.lane-head { display: flex; gap: 10px; align-items: center; font-size: 13px; margin-bottom: 8px; }
 .lane-head .name { font-weight: 700; font-size: 14px; }
 .lane-head .actions { margin-left: auto; display: flex; gap: 6px; }
-.lane-head .actions button { font-size: 12px; background: none; border: 1px solid var(--border); border-radius: 4px; padding: 1px 8px; }
+.lane-head .actions button { font-size: 12px; line-height: 18px; padding: 3px 10px; }
 .badge { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: #fff8c5; border: 1px solid #d4a72c; }
 .lane-error { color: var(--fail); font-size: 13px; }
 .lane-line { font-size: 13px; }
