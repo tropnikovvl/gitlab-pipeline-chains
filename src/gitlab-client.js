@@ -34,7 +34,11 @@ export function createGitlabClient({ baseUrl, token, fetch = globalThis.fetch, t
     }
     if (res.status === 401) throw new GitlabAuthError();
     if (res.status === 404) throw new GitlabNotFoundError(`Not found in GitLab (404): ${url}`);
-    if (!res.ok) throw new GitlabError(`GitLab responded ${res.status}`, res.status);
+    if (!res.ok) {
+      const err = new GitlabError(`GitLab responded ${res.status}`, res.status);
+      if (res.status === 429) err.retryAfterSec = Number(res.headers.get('retry-after')) || 60;
+      throw err;
+    }
     return res;
   }
 

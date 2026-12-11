@@ -11,7 +11,7 @@ import { standardChain, fakeGraphqlClient } from './fixtures/pipelines.js';
 
 const PUBLIC = new URL('../public/', import.meta.url).pathname;
 
-async function start({ watches = [], rest, restPage, raw } = {}) {
+async function start({ watches = [], rest, restPage, raw, options = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'app-'));
   const watchesPath = join(dir, 'watches.json');
   if (raw !== undefined) await writeFile(watchesPath, raw);
@@ -23,7 +23,7 @@ async function start({ watches = [], rest, restPage, raw } = {}) {
     restPage: async (path, query) => (restPage ? restPage(path, query) : { data: [], nextPage: null }),
   };
   const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
-  const server = http.createServer(createApp({ config, client, tagCache: createTagCache(), publicDir: PUBLIC }));
+  const server = http.createServer(createApp({ config, client, tagCache: createTagCache(), publicDir: PUBLIC, ...options }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   return { base, close: () => new Promise((r) => server.close(r)) };
@@ -159,7 +159,8 @@ test('GET /api/chains: one lane fails with 500, other lane ok', async (t) => {
   t.after(s.close);
   const res = await fetch(`${s.base}/api/chains`);
   assert.equal(res.status, 200);
-  const entries = await res.json();
+  const { entries, rateLimitedUntil } = await res.json();
+  assert.equal(rateLimitedUntil, null);
   assert.match(entries[0].error, /500/);
   assert.equal(entries[0].chain, null);
   assert.equal(entries[1].chain.project, 'group/backend');
@@ -173,13 +174,13 @@ test('GET /api/chains: fetch rejection -> lane error, status 200', async (t) => 
   t.after(s.close);
   const res = await fetch(`${s.base}/api/chains`);
   assert.equal(res.status, 200);
-  assert.match((await res.json())[0].error, /unreachable/);
+  assert.match((await res.json()).entries[0].error, /unreachable/);
 });
 
 test('GET /api/chains: no pipelines -> error "No pipelines"', async (t) => {
   const s = await start({ watches: [twoWatches[1]], rest: () => [] });
   t.after(s.close);
-  assert.equal((await (await fetch(`${s.base}/api/chains`)).json())[0].error, 'No pipelines');
+  assert.equal((await (await fetch(`${s.base}/api/chains`)).json()).entries[0].error, 'No pipelines');
 });
 
 test('GET /api/chains: auth error -> 401 with token message', async (t) => {
@@ -213,4 +214,68 @@ test('unknown path -> 404', async (t) => {
   t.after(s.close);
   assert.equal((await fetch(`${s.base}/../../etc/passwd`)).status, 404);
   assert.equal((await fetch(`${s.base}/server.js`)).status, 404);
+});
+
+const getChains = async (s) => (await fetch(`${s.base}/api/chains`)).json();
+
+test('GET /api/chains twice within the cache time calls GitLab once', async (t) => {
+  let calls = 0;
+  const s = await start({ watches: [twoWatches[1]], rest: () => { calls += 1; return [{ iid: 4812 }]; } });
+  t.after(s.close);
+  await Promise.all([getChains(s), getChains(s)]);
+  await getChains(s);
+  assert.equal(calls, 1);
+});
+
+test('POST /api/watches clears the chains cache', async (t) => {
+  let calls = 0;
+  const s = await start({ watches: [twoWatches[1]], rest: (p) => {
+    if (p === '/projects/g%2Fnew') return { default_branch: 'main' };
+    calls += 1;
+    return [{ iid: 4812 }];
+  } });
+  t.after(s.close);
+  await getChains(s);
+  await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/new' });
+  const { entries } = await getChains(s);
+  assert.equal(entries.length, 2);
+  assert.equal(calls, 3);
+});
+
+test('429 keeps the last good chain, marks it stale and pauses GitLab calls', async (t) => {
+  let limited = false;
+  let calls = 0;
+  const s = await start({
+    watches: [twoWatches[1]],
+    options: { cacheMs: 0 },
+    rest: () => {
+      calls += 1;
+      if (limited) { const e = new GitlabError('GitLab responded 429', 429); e.retryAfterSec = 40; throw e; }
+      return [{ iid: 4812 }];
+    },
+  });
+  t.after(s.close);
+  const first = await getChains(s);
+  assert.equal(first.entries[0].stale, false);
+  limited = true;
+  const second = await getChains(s);
+  assert.equal(second.entries[0].chain.project, 'group/backend');
+  assert.equal(second.entries[0].stale, true);
+  assert.equal(second.entries[0].error, null);
+  assert.ok(second.rateLimitedUntil > Date.now() + 30_000);
+  const before = calls;
+  const third = await getChains(s);
+  assert.equal(calls, before);
+  assert.equal(third.entries[0].stale, true);
+});
+
+test('429 with no earlier data shows a rate limit error in the lane', async (t) => {
+  const s = await start({
+    watches: [twoWatches[1]],
+    rest: () => { const e = new GitlabError('GitLab responded 429', 429); e.retryAfterSec = 5; throw e; },
+  });
+  t.after(s.close);
+  const { entries, rateLimitedUntil } = await getChains(s);
+  assert.match(entries[0].error, /rate limit/);
+  assert.ok(rateLimitedUntil > Date.now());
 });

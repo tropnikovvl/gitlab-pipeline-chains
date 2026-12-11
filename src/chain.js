@@ -104,11 +104,11 @@ async function fetchRaw(client, ref) {
   return { ...raw, jobs: { ...raw.jobs, nodes } };
 }
 
-export async function buildChain(client, start, baseUrl) {
-  const cache = new Map();
-  const load = async (ref) => {
+// `cache` can be shared by several chains of one refresh, so a pipeline is loaded once.
+export async function buildChain(client, start, baseUrl, cache = new Map()) {
+  const load = (ref) => {
     const k = keyOf(ref);
-    if (!cache.has(k)) cache.set(k, await fetchRaw(client, ref));
+    if (!cache.has(k)) cache.set(k, fetchRaw(client, ref));
     return cache.get(k);
   };
 

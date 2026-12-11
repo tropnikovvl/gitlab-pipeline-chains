@@ -155,3 +155,14 @@ test('upstream link that fails to load -> upstream-hidden stub', async () => {
   assert.equal(root.reason, 'upstream-hidden');
   assert.equal(root.children[0].project, 'g/a');
 });
+
+test('a shared cache loads each pipeline once across chains', async () => {
+  const c = fakeGraphqlClient(standardChain());
+  const shared = new Map();
+  await Promise.all([
+    buildChain(c, { project: 'group/backend', iid: '4812' }, BASE, shared),
+    buildChain(c, { project: 'group/deploy', iid: '991' }, BASE, shared),
+    buildChain(c, { project: 'group/docs', iid: '207' }, BASE, shared),
+  ]);
+  assert.equal(c.calls.length, 3);
+});

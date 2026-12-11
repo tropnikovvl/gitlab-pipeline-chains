@@ -106,3 +106,12 @@ test('request that never answers times out with GitlabError', async () => {
     return true;
   });
 });
+
+test('429 carries Retry-After seconds', async () => {
+  const f = fakeFetch([{ status: 429, headers: { 'retry-after': '43' } }]);
+  await assert.rejects(make(f).rest('/x'), (e) => {
+    assert.equal(e.status, 429);
+    assert.equal(e.retryAfterSec, 43);
+    return true;
+  });
+});

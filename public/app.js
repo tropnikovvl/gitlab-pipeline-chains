@@ -133,7 +133,7 @@ async function removeWatch(watch) {
 }
 
 function renderLane(entry) {
-  const { watch, chain, error, viaTriggerToken } = entry;
+  const { watch, chain, error, viaTriggerToken, stale } = entry;
   const collapsed = isCollapsed(watch.id);
   const top = chain ? firstPipeline(chain) : null;
   const summary = chain ? summarizeChain(chain) : null;
@@ -152,6 +152,7 @@ function renderLane(entry) {
     el('span', { class: `name ${statusClass(status)}` }, `${icon(status)} ${watch.project} / ${refLabel(watch)}`),
     el('span', { class: 'muted' }, sumText),
     viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
+    stale ? el('span', { class: 'badge' }, 'old data') : null,
     el('span', { class: 'actions' },
       chain ? el('button', {
         type: 'button',
@@ -198,7 +199,15 @@ async function refresh() {
       $('lanes').replaceChildren();
     } else {
       banner.hidden = true;
-      render(body);
+      render(body.entries);
+      const notice = $('rate-limit');
+      if (body.rateLimitedUntil) {
+        const sec = Math.max(0, Math.ceil((body.rateLimitedUntil - Date.now()) / 1000));
+        notice.textContent = `GitLab rate limit: next request in ${sec} s`;
+        notice.hidden = false;
+      } else {
+        notice.hidden = true;
+      }
     }
     $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}`;
   } catch {

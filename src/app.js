@@ -38,7 +38,9 @@ async function readBody(req) {
   }
 }
 
-export function createApp({ config, client, tagCache, publicDir }) {
+const RATE_LIMIT_MESSAGE = 'GitLab rate limit reached, waiting before the next request';
+
+export function createApp({ config, client, tagCache, publicDir, cacheMs = 20_000, now = Date.now }) {
   const { watchesPath, gitlabUrl } = config;
 
   const MAX_GROUP_PAGES = 50;
@@ -108,7 +110,10 @@ export function createApp({ config, client, tagCache, publicDir }) {
       list.push(watch);
       added.push(watch);
     }
-    if (added.length) await writeWatches(watchesPath, list);
+    if (added.length) {
+      await writeWatches(watchesPath, list);
+      invalidate();
+    }
     sendJson(res, added.length ? 201 : 200, { added, skipped });
   }
 
@@ -117,24 +122,61 @@ export function createApp({ config, client, tagCache, publicDir }) {
     const rest = list.filter((w) => w.id !== id);
     if (rest.length === list.length) throw new HttpError(404, 'Watch not found');
     await writeWatches(watchesPath, rest);
+    invalidate();
     sendJson(res, 204);
   }
 
-  async function chainFor(watch) {
+  // State shared by all browser tabs: one refresh at a time, its result kept for cacheMs,
+  // the last good entry of every watch, and a pause after GitLab answers 429.
+  let cached = null;
+  let blockedUntil = 0;
+  const lastGood = new Map();
+
+  const invalidate = () => { cached = null; };
+
+  function fromLastGood(watch, error) {
+    const prev = lastGood.get(watch.id);
+    if (prev) return { ...prev, watch, stale: true };
+    return { watch, chain: null, error, viaTriggerToken: false, stale: false };
+  }
+
+  async function chainFor(watch, shared) {
     try {
       const start = await findLatestPipeline(client, watch, tagCache);
-      if (!start) return { watch, chain: null, error: 'No pipelines', viaTriggerToken: false };
-      const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl);
-      return { watch, chain: root, error: null, viaTriggerToken };
+      if (!start) return { watch, chain: null, error: 'No pipelines', viaTriggerToken: false, stale: false };
+      const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl, shared);
+      const entry = { watch, chain: root, error: null, viaTriggerToken, stale: false };
+      lastGood.set(watch.id, entry);
+      return entry;
     } catch (e) {
       if (e instanceof GitlabAuthError) throw e;
-      return { watch, chain: null, error: e.message, viaTriggerToken: false };
+      if (e instanceof GitlabError && e.status === 429) {
+        blockedUntil = Math.max(blockedUntil, now() + (e.retryAfterSec ?? 60) * 1000);
+        return fromLastGood(watch, RATE_LIMIT_MESSAGE);
+      }
+      return { watch, chain: null, error: e.message, viaTriggerToken: false, stale: false };
     }
   }
 
-  async function chains(res) {
+  async function computeChains() {
     const list = await readWatches(watchesPath);
-    sendJson(res, 200, await Promise.all(list.map(chainFor)));
+    let entries;
+    if (now() < blockedUntil) {
+      entries = list.map((w) => fromLastGood(w, RATE_LIMIT_MESSAGE));
+    } else {
+      const shared = new Map();
+      entries = await Promise.all(list.map((w) => chainFor(w, shared)));
+    }
+    return { entries, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+  }
+
+  async function chains(res) {
+    if (!cached || now() - cached.at >= cacheMs) {
+      const promise = computeChains();
+      cached = { at: now(), promise };
+      promise.catch(() => { if (cached?.promise === promise) cached = null; });
+    }
+    sendJson(res, 200, await cached.promise);
   }
 
   async function serveStatic(res, path) {
