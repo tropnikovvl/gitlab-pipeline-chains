@@ -29,6 +29,11 @@ async function start({ watches = [], rest, restPage, raw, options = {} } = {}) {
 }
 
 const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const getChains = async (s) => (await fetch(`${s.base}/api/chains`)).json();
+const refreshOne = (s, id) => fetch(`${s.base}/api/chains/${id}/refresh`, { method: 'POST' });
+const patchRef = (s, id, ref) => fetch(`${s.base}/api/watches/${id}`, {
+  method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref }),
+});
 
 test('POST pipeline link on tag -> latest-tag watch', async (t) => {
   const s = await start({ rest: () => ({ tag: true, ref: 'v1' }) });
@@ -96,29 +101,97 @@ const groupPages = {
   2: { data: [{ path_with_namespace: 'g/grp/sub/web', default_branch: 'develop' }], nextPage: null },
 };
 
-test('POST group link -> one watch per project on its default branch', async (t) => {
-  const queries = [];
-  const s = await start({ rest: groupRest, restPage: (path, q) => { queries.push({ path, q }); return groupPages[q.page]; } });
-  t.after(s.close);
-  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/grp' });
-  assert.equal(res.status, 201);
-  const body = await res.json();
-  assert.deepEqual(body.added.map((w) => [w.project, w.ref]), [
-    ['g/grp/api', { type: 'branch', name: 'main' }],
-    ['g/grp/sub/web', { type: 'branch', name: 'develop' }],
-  ]);
-  assert.deepEqual(body.skipped, ['g/grp/empty']);
-  assert.equal(queries[0].path, '/groups/77/projects');
-  assert.equal(queries[0].q.include_subgroups, true);
-  assert.equal(queries[0].q.archived, false);
-});
-
-test('POST group link with latest-tag mode -> every project gets latest-tag', async (t) => {
+test('POST group link -> one group watch, a second add is skipped', async (t) => {
   const s = await start({ rest: groupRest, restPage: (_, q) => groupPages[q.page] });
   t.after(s.close);
-  const body = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/groups/g/grp/-/shared', ref: { type: 'latest-tag' } })).json();
-  assert.equal(body.added.length, 3);
-  assert.ok(body.added.every((w) => w.ref.type === 'latest-tag'));
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/groups/g/grp/-/shared' });
+  assert.equal(res.status, 201);
+  const { added: [w] } = await res.json();
+  assert.equal(w.group, 'g/grp');
+  assert.equal(w.project, undefined);
+  const again = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/grp' })).json();
+  assert.deepEqual(again, { added: [], skipped: ['g/grp'] });
+});
+
+// A group "group" with three projects of the standard chain fixture.
+const chainGroupRest = (path) => {
+  if (path === '/groups/group') return { id: 5 };
+  if (path === '/projects/group%2Fbackend/pipelines') return [{ iid: 4812 }];
+  if (path === '/projects/group%2Fdeploy/pipelines') return [{ iid: 991 }];
+  if (path === '/projects/group%2Fdocs/pipelines') return [{ iid: 207 }];
+  throw new Error('unexpected ' + path);
+};
+let chainGroupProjects = ['group/backend', 'group/deploy', 'group/docs'];
+const chainGroupPage = () => ({
+  data: chainGroupProjects.map((p) => ({ path_with_namespace: p, default_branch: 'main' })),
+  nextPage: null,
+});
+const groupWatch = [{ id: 'g1', group: 'group' }];
+
+test('GET /api/chains expands a group watch into member lanes', async (t) => {
+  chainGroupProjects = ['group/backend', 'group/deploy', 'group/docs'];
+  const s = await start({ watches: groupWatch, rest: chainGroupRest, restPage: chainGroupPage });
+  t.after(s.close);
+  const { entries, groups } = await getChains(s);
+  assert.deepEqual(entries.map((e) => e.watch.id), ['g1:group/backend', 'g1:group/deploy', 'g1:group/docs']);
+  assert.deepEqual(entries[0].watch.group, { id: 'g1', path: 'group' });
+  assert.equal(entries[1].chain.project, 'group/backend');
+  assert.deepEqual(groups, [{ id: 'g1', path: 'group', count: 3, error: null, excluded: [] }]);
+});
+
+test('a new project in the group appears after the group TTL', async (t) => {
+  chainGroupProjects = ['group/backend'];
+  const s = await start({ watches: groupWatch, rest: chainGroupRest, restPage: chainGroupPage, options: { cacheMs: 0, groupTtlMs: 0 } });
+  t.after(s.close);
+  assert.equal((await getChains(s)).entries.length, 1);
+  chainGroupProjects = ['group/backend', 'group/docs'];
+  assert.equal((await getChains(s)).entries.length, 2);
+});
+
+test('PATCH on a member stores an override in the group watch', async (t) => {
+  chainGroupProjects = ['group/backend', 'group/deploy'];
+  const s = await start({ watches: groupWatch, rest: (p, q) => (p.endsWith('/pipelines') ? [{ iid: q.ref === 'v1' ? 4812 : 991 }] : chainGroupRest(p)), restPage: chainGroupPage });
+  t.after(s.close);
+  const res = await patchRef(s, encodeURIComponent('g1:group/deploy'), { type: 'tag', name: 'v1' });
+  assert.equal(res.status, 200);
+  const [saved] = await (await fetch(`${s.base}/api/watches`)).json();
+  assert.deepEqual(saved.overrides, { 'group/deploy': { type: 'tag', name: 'v1' } });
+  const { entries } = await getChains(s);
+  assert.deepEqual(entries[1].watch.ref, { type: 'tag', name: 'v1' });
+});
+
+test('DELETE on a member hides it, DELETE on the group removes the group', async (t) => {
+  chainGroupProjects = ['group/backend', 'group/deploy'];
+  const s = await start({ watches: groupWatch, rest: chainGroupRest, restPage: chainGroupPage });
+  t.after(s.close);
+  assert.equal((await fetch(`${s.base}/api/watches/${encodeURIComponent('g1:group/deploy')}`, { method: 'DELETE' })).status, 204);
+  const [saved] = await (await fetch(`${s.base}/api/watches`)).json();
+  assert.deepEqual(saved.excluded, ['group/deploy']);
+  assert.deepEqual((await getChains(s)).entries.map((e) => e.watch.project), ['group/backend']);
+  assert.equal((await fetch(`${s.base}/api/watches/g1`, { method: 'DELETE' })).status, 204);
+  assert.deepEqual((await getChains(s)).entries, []);
+});
+
+test('refresh and refs work for a member lane', async (t) => {
+  chainGroupProjects = ['group/backend'];
+  const s = await start({ watches: groupWatch, rest: (p, q) => {
+    if (p === '/projects/group%2Fbackend/repository/branches') return [{ name: 'main', default: true }];
+    if (p === '/projects/group%2Fbackend/repository/tags') return [];
+    return chainGroupRest(p, q);
+  }, restPage: chainGroupPage });
+  t.after(s.close);
+  const id = encodeURIComponent('g1:group/backend');
+  const { entry } = await (await refreshOne(s, id)).json();
+  assert.equal(entry.chain.project, 'group/backend');
+  assert.deepEqual((await (await fetch(`${s.base}/api/watches/${id}/refs`)).json()).branches, ['main']);
+});
+
+test('a group that cannot be read shows its error in groups', async (t) => {
+  const s = await start({ watches: [{ id: 'g1', group: 'gone' }], rest: () => { throw new GitlabNotFoundError(); } });
+  t.after(s.close);
+  const { entries, groups } = await getChains(s);
+  assert.deepEqual(entries, []);
+  assert.match(groups[0].error, /404/);
 });
 
 test('POST link to nothing visible -> 400', async (t) => {
@@ -215,7 +288,6 @@ test('unknown path -> 404', async (t) => {
   assert.equal((await fetch(`${s.base}/server.js`)).status, 404);
 });
 
-const getChains = async (s) => (await fetch(`${s.base}/api/chains`)).json();
 
 test('GET /api/chains twice within the cache time calls GitLab once', async (t) => {
   let calls = 0;
@@ -279,7 +351,6 @@ test('429 with no earlier data shows a rate limit error in the lane', async (t) 
   assert.ok(rateLimitedUntil > Date.now());
 });
 
-const refreshOne = (s, id) => fetch(`${s.base}/api/chains/${id}/refresh`, { method: 'POST' });
 
 test('POST /api/chains/:id/refresh rebuilds one watch past the cache', async (t) => {
   const calls = [];
@@ -326,9 +397,6 @@ test('GET /api/chains?fresh=1 skips the cache', async (t) => {
 });
 
 const oneWatch = [{ id: 'w1', project: 'g/r', ref: { type: 'branch', name: 'main' } }];
-const patchRef = (s, id, ref) => fetch(`${s.base}/api/watches/${id}`, {
-  method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref }),
-});
 
 test('GET /api/watches/:id/refs lists branches and tags with search', async (t) => {
   const seen = [];
@@ -364,4 +432,32 @@ test('PATCH with an invalid ref -> 400, unknown watch -> 404', async (t) => {
   t.after(s.close);
   assert.equal((await patchRef(s, 'w1', { type: 'branch', name: '' })).status, 400);
   assert.equal((await patchRef(s, 'nope', { type: 'latest-tag' })).status, 404);
+});
+
+test('DELETE on a subgroup hides all its projects, POST show brings a path back', async (t) => {
+  chainGroupProjects = ['group/backend', 'group/sub/deploy', 'group/sub/inner/docs'];
+  const rest = (p) => {
+    if (p === '/projects/group%2Fsub%2Fdeploy/pipelines') return [{ iid: 991 }];
+    if (p === '/projects/group%2Fsub%2Finner%2Fdocs/pipelines') return [{ iid: 207 }];
+    return chainGroupRest(p);
+  };
+  const s = await start({ watches: groupWatch, rest, restPage: chainGroupPage });
+  t.after(s.close);
+  const sub = encodeURIComponent('g1:group/sub');
+  assert.equal((await fetch(`${s.base}/api/watches/${sub}`, { method: 'DELETE' })).status, 204);
+  let body = await getChains(s);
+  assert.deepEqual(body.entries.map((e) => e.watch.project), ['group/backend']);
+  assert.deepEqual(body.groups[0].excluded, ['group/sub']);
+  const res = await fetch(`${s.base}/api/watches/${sub}/show`, { method: 'POST' });
+  assert.equal(res.status, 204);
+  body = await getChains(s);
+  assert.equal(body.entries.length, 3);
+  assert.deepEqual(body.groups[0].excluded, []);
+});
+
+test('POST show on a path that is not hidden -> 404', async (t) => {
+  chainGroupProjects = ['group/backend'];
+  const s = await start({ watches: groupWatch, rest: chainGroupRest, restPage: chainGroupPage });
+  t.after(s.close);
+  assert.equal((await fetch(`${s.base}/api/watches/${encodeURIComponent('g1:group/x')}/show`, { method: 'POST' })).status, 404);
 });

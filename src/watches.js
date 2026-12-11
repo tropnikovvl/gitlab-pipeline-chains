@@ -7,9 +7,29 @@ export function validateRef(ref) {
   return 'has an invalid "ref": use {"type":"branch","name":"..."}, {"type":"tag","name":"..."} or {"type":"latest-tag"}';
 }
 
+function validateGroupWatch(w) {
+  if (typeof w.group !== 'string' || !w.group) return 'has an empty "group"';
+  if (w.ref !== undefined) {
+    const problem = validateRef(w.ref);
+    if (problem) return problem;
+  }
+  if (w.overrides !== undefined) {
+    if (!w.overrides || typeof w.overrides !== 'object') return 'has invalid "overrides"';
+    for (const ref of Object.values(w.overrides)) {
+      const problem = validateRef(ref);
+      if (problem) return `has an override that ${problem}`;
+    }
+  }
+  if (w.excluded !== undefined && !(Array.isArray(w.excluded) && w.excluded.every((p) => typeof p === 'string'))) {
+    return 'has invalid "excluded"';
+  }
+  return null;
+}
+
 function validateWatch(w) {
   if (!w || typeof w !== 'object') return 'is not an object';
   if (typeof w.id !== 'string' || !w.id) return 'has no "id"';
+  if ('group' in w) return validateGroupWatch(w);
   if (typeof w.project !== 'string' || !w.project) return 'has no "project"';
   return validateRef(w.ref);
 }

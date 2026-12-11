@@ -193,3 +193,13 @@ test('child pipelines of one node load in parallel, order kept', async () => {
   assert.deepEqual(root.children.map((n) => n.project), ['g/c1', 'g/c2', 'g/c3']);
   assert.deepEqual(root.stages[0].jobs.map((j) => j.childIndex), [0, 1, 2]);
 });
+
+test('triggers follow the order of the rendered job rows, so arrows do not cross', () => {
+  const raw = pipeline({ project: 'g/a', iid: 1, stages: ['children', 'notify'], jobs: [
+    job('notify', 'notify', 'SUCCESS', { bridge: true, downstream: link('g/n', 3) }),
+    job('child-b', 'children', 'SUCCESS', { bridge: true, downstream: link('g/a', 5) }),
+    job('child-a', 'children', 'SUCCESS', { bridge: true, downstream: link('g/a', 4) }),
+  ] });
+  const { triggers } = normalizePipeline(raw, BASE);
+  assert.deepEqual(triggers.map((t) => t.name), ['child-b', 'child-a', 'notify']);
+});

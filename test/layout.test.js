@@ -73,3 +73,53 @@ test('pipelineNumber prefers the id from webUrl, falls back to iid', () => {
   assert.equal(pipelineNumber({ iid: '7', webUrl: 'https://gitlab.com/g/r/-/pipelines/3183308869' }), '3183308869');
   assert.equal(pipelineNumber({ iid: '7' }), '7');
 });
+
+test('findDuplicates keeps one lane per root pipeline, preferring the root project', async () => {
+  const { findDuplicates } = await import('../public/layout.js');
+  const root = chain();
+  const entry = (id, project, c) => ({ watch: { id, project }, chain: c });
+  const entries = [
+    entry('d', 'group/deploy', root),
+    entry('b', 'group/backend', root),
+    entry('x', 'group/docs', root),
+    entry('o', 'other', p('other', 1, 'success', [])),
+    entry('e', 'broken', null),
+  ];
+  assert.deepEqual([...findDuplicates(entries)], [['d', 'b'], ['x', 'b']]);
+});
+
+test('findDuplicates looks through an upstream-hidden stub', async () => {
+  const { findDuplicates } = await import('../public/layout.js');
+  const inner = chain();
+  const wrapped = stub('upstream-hidden', [inner]);
+  const dup = findDuplicates([
+    { watch: { id: 'a', project: 'group/backend' }, chain: wrapped },
+    { watch: { id: 'b', project: 'group/docs' }, chain: inner },
+  ]);
+  assert.deepEqual([...dup], [['b', 'a']]);
+});
+
+test('subgroupOf gives the subgroup path inside the group, empty for direct projects', async () => {
+  const { subgroupOf } = await import('../public/layout.js');
+  assert.equal(subgroupOf('top/app', 'top'), '');
+  assert.equal(subgroupOf('top/e2e/backend', 'top'), 'e2e');
+  assert.equal(subgroupOf('top/e2e/inner/web', 'top'), 'e2e/inner');
+});
+
+test('buildGroupTree nests subgroups and sorts projects and subgroups by name', async () => {
+  const { buildGroupTree, treeEntries } = await import('../public/layout.js');
+  const e = (project) => ({ watch: { project, group: { path: 'top' } } });
+  const tree = buildGroupTree([e('top/e2e/inner/web'), e('top/refs/gateway'), e('top/e2e/notify'), e('top/app'), e('top/e2e/backend')], 'top');
+  const shape = (n) => ({ path: n.path, projects: n.entries.map((x) => x.watch.project), children: n.children.map(shape) });
+  assert.deepEqual(shape(tree), {
+    path: '', projects: ['top/app'], children: [
+      { path: 'e2e', projects: ['top/e2e/backend', 'top/e2e/notify'], children: [
+        { path: 'e2e/inner', projects: ['top/e2e/inner/web'], children: [] },
+      ] },
+      { path: 'refs', projects: ['top/refs/gateway'], children: [] },
+    ],
+  });
+  assert.equal(tree.children[0].name, 'e2e');
+  assert.equal(tree.children[0].children[0].name, 'inner');
+  assert.deepEqual(treeEntries(tree.children[0]).map((x) => x.watch.project), ['top/e2e/backend', 'top/e2e/notify', 'top/e2e/inner/web']);
+});

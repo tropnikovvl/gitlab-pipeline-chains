@@ -84,3 +84,68 @@ export function summarizeChain(root) {
   const line = levels.filter(Boolean).map((l) => l.join(', ')).join(' → ');
   return { pipelines, failed, line };
 }
+
+function rootPipeline(node) {
+  if (node.kind === 'pipeline') return node;
+  for (const c of node.children) {
+    const p = rootPipeline(c);
+    if (p) return p;
+  }
+  return null;
+}
+
+// Lanes whose chains start at the same root pipeline show the same picture.
+// Returns Map(duplicate watch id -> kept watch id). The kept lane is the one that watches
+// the root pipeline's project, or else the first one.
+export function findDuplicates(entries) {
+  const byRoot = new Map();
+  for (const e of entries) {
+    const root = e.chain ? rootPipeline(e.chain) : null;
+    if (!root) continue;
+    if (!byRoot.has(root.id)) byRoot.set(root.id, { root, entries: [] });
+    byRoot.get(root.id).entries.push(e);
+  }
+  const duplicates = new Map();
+  for (const { root, entries: same } of byRoot.values()) {
+    if (same.length < 2) continue;
+    const kept = same.find((e) => e.watch.project === root.project) ?? same[0];
+    for (const e of same) if (e !== kept) duplicates.set(e.watch.id, kept.watch.id);
+  }
+  return duplicates;
+}
+
+// Path of the subgroup that holds a project, relative to the watched group. Empty for direct projects.
+export function subgroupOf(project, groupPath) {
+  const inner = project.slice(groupPath.length + 1);
+  const cut = inner.lastIndexOf('/');
+  return cut < 0 ? '' : inner.slice(0, cut);
+}
+
+// The members of one group as a tree of subgroups, like the group tree in GitLab.
+// A node holds its own projects (sorted by path) and its child subgroups (sorted by name).
+export function buildGroupTree(entries, groupPath) {
+  const root = { name: '', path: '', entries: [], children: [] };
+  const index = new Map([['', root]]);
+  const nodeFor = (path) => {
+    if (index.has(path)) return index.get(path);
+    const cut = path.lastIndexOf('/');
+    const parent = nodeFor(cut < 0 ? '' : path.slice(0, cut));
+    const node = { name: path.slice(cut + 1), path, entries: [], children: [] };
+    parent.children.push(node);
+    index.set(path, node);
+    return node;
+  };
+  for (const e of entries) nodeFor(subgroupOf(e.watch.project, groupPath)).entries.push(e);
+  const sortNode = (node) => {
+    node.entries.sort((a, b) => a.watch.project.localeCompare(b.watch.project));
+    node.children.sort((a, b) => a.name.localeCompare(b.name));
+    node.children.forEach(sortNode);
+  };
+  sortNode(root);
+  return root;
+}
+
+// All entries of a node and of every subgroup under it.
+export function treeEntries(node) {
+  return [...node.entries, ...node.children.flatMap(treeEntries)];
+}

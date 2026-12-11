@@ -6,6 +6,7 @@ import { parseGitlabUrl } from './gitlab-url.js';
 import { projectId, GitlabError, GitlabAuthError, GitlabNotFoundError } from './gitlab-client.js';
 import { findLatestPipeline } from './latest-pipeline.js';
 import { buildChain } from './chain.js';
+import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
 
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -40,13 +41,24 @@ async function readBody(req) {
 
 const RATE_LIMIT_MESSAGE = 'GitLab rate limit reached, waiting before the next request';
 
-export function createApp({ config, client, publicDir, cacheMs = 20_000, now = Date.now }) {
+export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now }) {
   const { watchesPath, gitlabUrl } = config;
+  const groupResolver = createGroupResolver({ client, ttlMs: groupTtlMs, now });
 
-  const MAX_GROUP_PAGES = 50;
+  // Lanes from watches.json: project watches as they are, group watches expanded to their projects.
+  async function readLanes() {
+    return expandWatches(await readWatches(watchesPath), groupResolver);
+  }
 
-  // Returns [{ project, ref }] for a pipeline, project or group link.
-  // A group gives one entry per project; ref is null for a project without a default branch.
+  async function findLane(id) {
+    const { lanes } = await readLanes();
+    const lane = lanes.find((l) => l.id === id);
+    if (!lane) throw new HttpError(404, 'Watch not found');
+    return lane;
+  }
+
+  // Returns [{ project, ref }] for a pipeline or project link, [{ group, ref }] for a group link.
+  // ref is null for a project without a default branch.
   async function resolveTargets(parsed, ref) {
     const encoded = projectId(parsed.project);
     if (parsed.pipelineId) {
@@ -72,16 +84,7 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
       }
       throw e;
     }
-    const projects = [];
-    let page = 1;
-    for (let i = 0; i < MAX_GROUP_PAGES && page; i += 1) {
-      const { data, nextPage } = await client.restPage(`/groups/${group.id}/projects`, {
-        include_subgroups: true, archived: false, order_by: 'path', sort: 'asc', per_page: 100, page,
-      });
-      projects.push(...data);
-      page = nextPage;
-    }
-    return projects.map(fromProject);
+    return [{ group: group.full_path ?? parsed.project, ref }];
   }
 
   async function addWatch(req, res) {
@@ -102,6 +105,16 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
     const added = [];
     const skipped = [];
     for (const t of targets) {
+      if (t.group) {
+        if (list.some((w) => w.group === t.group)) {
+          skipped.push(t.group);
+          continue;
+        }
+        const watch = { id: randomUUID().slice(0, 8), group: t.group, ...(t.ref ? { ref: t.ref } : {}) };
+        list.push(watch);
+        added.push(watch);
+        continue;
+      }
       if (!t.ref || list.some((w) => same(w, t))) {
         skipped.push(t.project);
         continue;
@@ -128,7 +141,7 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
 
   // Branches and tags of the watched project for the ref picker. Tags come newest first.
   async function listRefs(res, id, search) {
-    const { watch } = await findWatch(id);
+    const watch = await findLane(id);
     const base = `/projects/${projectId(watch.project)}/repository`;
     const query = { per_page: REF_LIST_SIZE, search: search || undefined };
     const [branches, tags] = await Promise.all([
@@ -146,15 +159,38 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
     const body = await readBody(req);
     const problem = validateRef(body.ref);
     if (problem) throw new HttpError(400, `Request ${problem}`);
-    const { list, watch } = await findWatch(id);
-    watch.ref = body.ref.type === 'latest-tag' ? { type: 'latest-tag' } : { type: body.ref.type, name: body.ref.name };
+    const ref = body.ref.type === 'latest-tag' ? { type: 'latest-tag' } : { type: body.ref.type, name: body.ref.name };
+    const member = parseMemberId(id);
+    const { list, watch } = await findWatch(member ? member.groupId : id);
+    if (member) watch.overrides = { ...watch.overrides, [member.project]: ref };
+    else watch.ref = ref;
     await writeWatches(watchesPath, list);
     lastGood.delete(id);
     invalidate();
-    sendJson(res, 200, watch);
+    sendJson(res, 200, member ? { ...watch, id, project: member.project, ref } : watch);
+  }
+
+  // Brings back a project or subgroup that a member delete hid.
+  async function showHidden(res, id) {
+    const member = parseMemberId(id);
+    if (!member) throw new HttpError(404, 'Not a hidden project or subgroup');
+    const { list, watch } = await findWatch(member.groupId);
+    if (!watch.excluded?.includes(member.project)) throw new HttpError(404, 'Not a hidden project or subgroup');
+    watch.excluded = watch.excluded.filter((p) => p !== member.project);
+    await writeWatches(watchesPath, list);
+    invalidate();
+    sendJson(res, 204);
   }
 
   async function deleteWatch(res, id) {
+    const member = parseMemberId(id);
+    if (member) {
+      const { list, watch } = await findWatch(member.groupId);
+      watch.excluded = [...new Set([...(watch.excluded ?? []), member.project])];
+      await writeWatches(watchesPath, list);
+      invalidate();
+      return sendJson(res, 204);
+    }
     const list = await readWatches(watchesPath);
     const rest = list.filter((w) => w.id !== id);
     if (rest.length === list.length) throw new HttpError(404, 'Watch not found');
@@ -196,7 +232,10 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
   }
 
   async function computeChains() {
-    const list = await readWatches(watchesPath);
+    const { lanes: list, groups } = await readLanes();
+    for (const g of groups) {
+      if (g.retryAfterSec) blockedUntil = Math.max(blockedUntil, now() + g.retryAfterSec * 1000);
+    }
     let entries;
     if (now() < blockedUntil) {
       entries = list.map((w) => fromLastGood(w, RATE_LIMIT_MESSAGE));
@@ -204,7 +243,7 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
       const shared = new Map();
       entries = await Promise.all(list.map((w) => chainFor(w, shared)));
     }
-    return { entries, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+    return { entries, groups, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
   }
 
   async function chains(res, fresh) {
@@ -218,13 +257,12 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
 
   // Rebuilds one watch now, past the cache, and puts the result into the cached list.
   async function refreshOne(res, id) {
-    const list = await readWatches(watchesPath);
-    const watch = list.find((w) => w.id === id);
-    if (!watch) throw new HttpError(404, 'Watch not found');
+    const watch = await findLane(id);
     const entry = now() < blockedUntil ? fromLastGood(watch, RATE_LIMIT_MESSAGE) : await chainFor(watch, new Map());
     const rateLimitedUntil = now() < blockedUntil ? blockedUntil : null;
     if (cached) {
       const promise = cached.promise.then((r) => ({
+        ...r,
         entries: r.entries.map((e) => (e.watch.id === id ? entry : e)),
         rateLimitedUntil,
       }));
@@ -250,6 +288,8 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, now = D
       const del = pathname.match(/^\/api\/watches\/([^/]+)$/);
       if (del && req.method === 'DELETE') return await deleteWatch(res, decodeURIComponent(del[1]));
       if (del && req.method === 'PATCH') return await changeRef(req, res, decodeURIComponent(del[1]));
+      const show = pathname.match(/^\/api\/watches\/([^/]+)\/show$/);
+      if (show && req.method === 'POST') return await showHidden(res, decodeURIComponent(show[1]));
       const refs = pathname.match(/^\/api\/watches\/([^/]+)\/refs$/);
       if (refs && req.method === 'GET') return await listRefs(res, decodeURIComponent(refs[1]), searchParams.get('search'));
       if (pathname === '/api/chains' && req.method === 'GET') return await chains(res, searchParams.get('fresh') === '1');

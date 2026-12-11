@@ -69,6 +69,9 @@ export function normalizePipeline(raw, baseUrl) {
     }
   }
 
+  // Children are drawn top to bottom in this order; it must match the order of the job rows.
+  triggers.sort((x, y) => x.jobIndexPath[0] - y.jobIndexPath[0] || x.jobIndexPath[1] - y.jobIndexPath[1]);
+
   return {
     node: {
       kind: 'pipeline',

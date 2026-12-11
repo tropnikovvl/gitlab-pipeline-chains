@@ -1,4 +1,4 @@
-import { layoutChain, summarizeChain, pipelineNumber } from './layout.js';
+import { layoutChain, summarizeChain, pipelineNumber, findDuplicates, buildGroupTree, treeEntries } from './layout.js';
 
 const DEFAULT_INTERVAL_SEC = 30;
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -179,13 +179,113 @@ function renderGraph(root, watchId) {
 // ---------- lanes ----------
 
 async function removeWatch(watch) {
-  if (!confirm(`Remove ${watch.project} / ${refLabel(watch)}?`)) return;
+  const question = watch.group
+    ? `Hide ${watch.project} from group ${watch.group.path}?`
+    : `Remove ${watch.project} / ${refLabel(watch)}?`;
+  if (!confirm(question)) return;
   await fetch(`/api/watches/${encodeURIComponent(watch.id)}`, { method: 'DELETE' });
   setCollapsed(watch.id, false);
-  refresh();
+  refresh(true);
 }
 
-function renderLane(entry) {
+async function removeGroup(group) {
+  if (!confirm(`Remove group ${group.path} and all its lanes?`)) return;
+  await fetch(`/api/watches/${encodeURIComponent(group.id)}`, { method: 'DELETE' });
+  refresh(true);
+}
+
+// A subgroup is hidden like a project: its full path goes to the group's "excluded" list.
+async function removeSubgroup(group, sub) {
+  if (!confirm(`Hide subgroup ${group.path}/${sub} and all its projects?`)) return;
+  await fetch(`/api/watches/${encodeURIComponent(`${group.id}:${group.path}/${sub}`)}`, { method: 'DELETE' });
+  refresh(true);
+}
+
+async function showHidden(group, path) {
+  await fetch(`/api/watches/${encodeURIComponent(`${group.id}:${path}`)}/show`, { method: 'POST' });
+  refresh(true);
+}
+
+// Groups whose list of hidden projects and subgroups is open. A view state, kept only in memory.
+const openHiddenLists = new Set();
+
+// Subheader of a subgroup inside a watched group. "collapse" folds every lane of the subgroup.
+// A folded group or subgroup shows only its header; the lanes under it are not drawn.
+// The fold state is a view setting and lives in localStorage, like folded lanes.
+const foldKey = (groupId, sub = '') => `folded:${groupId}:${sub}`;
+const isFolded = (groupId, sub) => localStorage.getItem(foldKey(groupId, sub)) === '1';
+function toggleFold(groupId, sub) {
+  if (isFolded(groupId, sub)) localStorage.removeItem(foldKey(groupId, sub));
+  else localStorage.setItem(foldKey(groupId, sub), '1');
+  render(lastEntries);
+}
+
+// Status of the members in one line, so a problem stays visible in a folded header.
+function memberStatus(members) {
+  const status = (e) => (e.error ? 'failed' : (e.chain ? firstPipeline(e.chain)?.status : null) ?? 'unknown');
+  const count = (pred) => members.filter((e) => pred(status(e))).length;
+  const failed = count((s) => s === 'failed');
+  const running = count((s) => s === 'running' || s === 'pending');
+  if (!members.length) return null;
+  const parts = [];
+  if (failed) parts.push(el('span', { class: 'st-failed' }, `${icon('failed')} ${failed} failed`));
+  if (running) parts.push(el('span', { class: 'st-running' }, `${icon('running')} ${running} running`));
+  if (!parts.length && count((s) => s === 'success') === members.length) parts.push(el('span', { class: 'st-success' }, `${icon('success')} all passed`));
+  return parts.length ? el('span', { class: 'member-status' }, ...parts) : null;
+}
+
+function foldButton(groupId, sub) {
+  const folded = isFolded(groupId, sub);
+  return el('button', {
+    type: 'button', title: folded ? 'Show the lanes' : 'Hide the lanes',
+    onclick: () => toggleFold(groupId, sub),
+  }, folded ? 'expand' : 'collapse');
+}
+
+function renderSubgroupHead(group, sub, members, hidden) {
+  return el('div', { class: 'subgroup-head' },
+    el('span', { class: 'subgroup-name' }, sub.split('/').pop(), ' ',
+      el('span', { class: 'subgroup-path' }, `${group.path}/${sub}`)),
+    el('span', { class: 'muted' }, [
+      `${members.length} projects`,
+      hidden ? `${hidden} shown in another lane` : null,
+    ].filter(Boolean).join(' · ')),
+    memberStatus(members),
+    el('span', { class: 'actions' },
+      foldButton(group.id, sub),
+      el('button', { type: 'button', title: 'Hide this subgroup; the group header lists it under hidden', onclick: () => removeSubgroup(group, sub) }, 'hide')));
+}
+
+// Returns the group header and, when it is open, the list of hidden projects and subgroups.
+function renderGroupHead(group, hidden, members = []) {
+  const excluded = group.excluded ?? [];
+  const listOpen = excluded.length > 0 && openHiddenLists.has(group.id);
+  const toggleList = () => {
+    if (listOpen) openHiddenLists.delete(group.id);
+    else openHiddenLists.add(group.id);
+    render(lastEntries);
+  };
+  const head = el('div', { class: 'group-head' },
+    el('span', { class: 'group-name' }, `group ${group.path}`),
+    el('span', { class: 'muted' }, [
+      `${group.count} projects`,
+      hidden ? `${hidden} with a chain shown in another lane` : null,
+    ].filter(Boolean).join(' · ')),
+    memberStatus(members),
+    group.error ? el('span', { class: 'lane-error' }, group.error) : null,
+    el('span', { class: 'actions' },
+      excluded.length ? el('button', { type: 'button', onclick: toggleList }, `${excluded.length} hidden ${listOpen ? '▴' : '▾'}`) : null,
+      foldButton(group.id),
+      el('button', { type: 'button', onclick: () => removeGroup(group) }, 'remove group')));
+  if (!listOpen) return [head];
+  const list = el('div', { class: 'hidden-list' },
+    ...excluded.map((path) => el('div', { class: 'hidden-item' },
+      el('span', {}, path.startsWith(`${group.path}/`) ? path.slice(group.path.length + 1) : path),
+      el('button', { type: 'button', onclick: () => showHidden(group, path) }, 'show'))));
+  return [head, list];
+}
+
+function renderLane(entry, alsoShown = []) {
   const { watch, chain, error, viaTriggerToken, stale } = entry;
   const collapsed = isCollapsed(watch.id);
   const top = chain ? firstPipeline(chain) : null;
@@ -210,13 +310,18 @@ function renderLane(entry) {
     el('span', { class: 'muted' }, sumText),
     viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
     stale ? el('span', { class: 'badge' }, 'old data') : null,
+    alsoShown?.length ? el('span', { class: 'muted also' }, `also covers ${alsoShown.join(', ')}`) : null,
     el('span', { class: 'actions' },
       refreshButton(watch.id, '', ' refresh'),
       chain ? el('button', {
         type: 'button',
         onclick: () => { setCollapsed(watch.id, !collapsed); render(lastEntries); },
       }, collapsed ? 'expand' : 'collapse') : null,
-      el('button', { type: 'button', onclick: () => removeWatch(watch) }, 'remove')));
+      el('button', {
+        type: 'button',
+        title: watch.group ? 'Hide this project; the group header lists it under hidden' : 'Remove this lane',
+        onclick: () => removeWatch(watch),
+      }, watch.group ? 'hide' : 'remove')));
 
   let body;
   if (error) body = el('div', { class: 'lane-error' }, error);
@@ -227,13 +332,60 @@ function renderLane(entry) {
 }
 
 let lastEntries = [];
+let lastGroups = [];
 
-function render(entries) {
+const laneName = (watch) => `${watch.project.split('/').pop()} / ${refLabel(watch)}`;
+
+// Lanes in watches.json order. Members of a group follow their group header.
+// A lane whose chain is already shown by another lane is hidden; the kept lane lists it.
+function render(entries, groups = lastGroups) {
   lastEntries = entries;
+  lastGroups = groups;
+  const duplicates = findDuplicates(entries);
+  const covered = new Map();
+  for (const e of entries) {
+    const keptId = duplicates.get(e.watch.id);
+    if (keptId) covered.set(keptId, [...(covered.get(keptId) ?? []), laneName(e.watch)]);
+  }
+  const hiddenInGroup = (groupId) => entries.filter((e) => e.watch.group?.id === groupId && duplicates.has(e.watch.id)).length;
+
+  const out = [];
+  const headed = new Set();
+  const lane = (e) => { if (!duplicates.has(e.watch.id)) out.push(renderLane(e, covered.get(e.watch.id))); };
+  for (const e of entries) {
+    const groupId = e.watch.group?.id;
+    if (!groupId) {
+      lane(e);
+      continue;
+    }
+    if (headed.has(groupId)) continue;
+    headed.add(groupId);
+    const group = groups.find((g) => g.id === groupId);
+    const groupMembers = entries.filter((x) => x.watch.group?.id === groupId);
+    if (group) out.push(...renderGroupHead(group, hiddenInGroup(groupId), groupMembers));
+    if (isFolded(groupId)) continue;
+    // The group as a tree: its own projects first, then each subgroup in a box indented one level.
+    // A folded subgroup keeps its header and hides everything under it.
+    const drawNode = (node, into) => {
+      for (const m of node.entries) {
+        if (!duplicates.has(m.watch.id)) into.push(renderLane(m, covered.get(m.watch.id)));
+      }
+      for (const child of node.children) {
+        const members = treeEntries(child);
+        const box = [renderSubgroupHead(group ?? m0.watch.group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
+        if (!isFolded(groupId, child.path)) drawNode(child, box);
+        into.push(el('div', { class: 'subgroup' }, ...box));
+      }
+    };
+    const m0 = groupMembers[0];
+    drawNode(buildGroupTree(groupMembers, m0.watch.group.path), out);
+  }
+  for (const g of groups) if (!headed.has(g.id)) out.push(...renderGroupHead(g, 0));
+
   const lanes = $('lanes');
-  lanes.replaceChildren(...entries.map(renderLane));
-  if (!entries.length) {
-    lanes.append(el('p', { class: 'muted' }, 'Nothing watched yet. Click "+ add" and paste a pipeline link.'));
+  lanes.replaceChildren(...out);
+  if (!out.length) {
+    lanes.append(el('p', { class: 'muted' }, 'Nothing watched yet. Click "+ add" and paste a pipeline, project or group link.'));
   }
   applyBusy();
 }
@@ -296,7 +448,7 @@ async function load(fresh) {
       $('lanes').replaceChildren();
     } else {
       banner.hidden = true;
-      render(body.entries);
+      render(body.entries, body.groups ?? []);
       showRateLimit(body.rateLimitedUntil);
     }
     stamp();
