@@ -191,3 +191,29 @@ test('an empty lane is neither a problem nor running', async () => {
   const { entrySortKey } = await import('../public/layout.js');
   assert.equal(entrySortKey({ watch: { project: 'g/x' }, chain: null, error: null, empty: true }).rank, 2);
 });
+
+test('matchesSearch looks at project, ref, group, chain projects and status; all words must match', async () => {
+  const { matchesSearch } = await import('../public/layout.js');
+  const entry = {
+    watch: { project: 'top/e2e/backend', ref: { type: 'branch', name: 'feature/login' }, group: { path: 'top' } },
+    chain: chain(),
+    error: null,
+  };
+  assert.equal(matchesSearch(entry, ''), true);
+  assert.equal(matchesSearch(entry, 'BACKEND'), true);
+  assert.equal(matchesSearch(entry, 'login'), true);
+  assert.equal(matchesSearch(entry, 'docs'), true);
+  assert.equal(matchesSearch(entry, 'top'), true);
+  assert.equal(matchesSearch(entry, 'backend login'), true);
+  assert.equal(matchesSearch(entry, 'backend nothing'), false);
+  assert.equal(matchesSearch(entry, 'frontend'), false);
+  assert.equal(matchesSearch(entry, 'success'), true);
+});
+
+test('matchesSearch matches a latest-tag watch by the shown tag and by "latest tag"', async () => {
+  const { matchesSearch } = await import('../public/layout.js');
+  const root = { ...p('g/front', 9, 'success', []), ref: 'v1.1.0' };
+  const entry = { watch: { project: 'g/front', ref: { type: 'latest-tag' } }, chain: root, error: null };
+  assert.equal(matchesSearch(entry, 'v1.1'), true);
+  assert.equal(matchesSearch(entry, 'latest tag'), true);
+});

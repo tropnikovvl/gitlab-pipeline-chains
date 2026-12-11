@@ -1,6 +1,6 @@
 import {
   layoutChain, summarizeChain, pipelineNumber, findDuplicates, buildGroupTree, treeEntries,
-  SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree, formatDuration, elapsed,
+  SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree, formatDuration, elapsed, matchesSearch,
 } from './layout.js';
 
 // Lane order: a view setting kept in localStorage.
@@ -369,9 +369,17 @@ const laneName = (watch) => `${watch.project.split('/').pop()} / ${refLabel(watc
 
 // Lanes in watches.json order. Members of a group follow their group header.
 // A lane whose chain is already shown by another lane is hidden; the kept lane lists it.
-function render(entries, groups = lastGroups) {
-  lastEntries = entries;
+// Text in the search box. While it is not empty, only matching lanes are drawn and folds are ignored.
+let searchQuery = '';
+
+function render(allEntries, groups = lastGroups) {
+  lastEntries = allEntries;
   lastGroups = groups;
+  const entries = searchQuery ? allEntries.filter((e) => matchesSearch(e, searchQuery)) : allEntries;
+  const searchCount = $('search-count');
+  searchCount.hidden = !searchQuery;
+  searchCount.textContent = `${entries.length} of ${allEntries.length}`;
+  const folded = (groupId, sub) => !searchQuery && isFolded(groupId, sub);
   const duplicates = findDuplicates(entries);
   const covered = new Map();
   for (const e of entries) {
@@ -390,7 +398,7 @@ function render(entries, groups = lastGroups) {
       items.push({ groupId, members: entries.filter((x) => x.watch.group?.id === groupId) });
     }
   }
-  for (const g of groups) if (!items.some((i) => i.groupId === g.id)) items.push({ groupId: g.id, members: [] });
+  if (!searchQuery) for (const g of groups) if (!items.some((i) => i.groupId === g.id)) items.push({ groupId: g.id, members: [] });
   if (mode !== 'added') {
     const key = (i) => (i.entry ? entrySortKey(i.entry) : groupSortKey(groups.find((g) => g.id === i.groupId)?.path ?? '', i.members));
     items.sort((a, b) => compareSortKeys(mode, key(a), key(b)));
@@ -406,7 +414,7 @@ function render(entries, groups = lastGroups) {
     const group = groups.find((g) => g.id === groupId) ?? groupMembers[0]?.watch.group;
     if (!group) continue;
     out.push(...renderGroupHead(group, hiddenInGroup(groupId), groupMembers));
-    if (isFolded(groupId) || !groupMembers.length) continue;
+    if (folded(groupId) || !groupMembers.length) continue;
     // The group as a tree: its own projects first, then each subgroup in a box indented one level.
     // A folded subgroup keeps its header and hides everything under it.
     const drawNode = (node, into) => {
@@ -416,7 +424,7 @@ function render(entries, groups = lastGroups) {
       for (const child of node.children) {
         const members = treeEntries(child);
         const box = [renderSubgroupHead(group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
-        if (!isFolded(groupId, child.path)) drawNode(child, box);
+        if (!folded(groupId, child.path)) drawNode(child, box);
         into.push(el('div', { class: 'subgroup' }, ...box));
       }
     };
@@ -426,7 +434,9 @@ function render(entries, groups = lastGroups) {
   const lanes = $('lanes');
   lanes.replaceChildren(...out);
   if (!out.length) {
-    lanes.append(el('p', { class: 'muted' }, 'Nothing watched yet. Click "+ add" and paste a pipeline, project or group link.'));
+    lanes.append(el('p', { class: 'muted' }, searchQuery
+      ? `No lanes match "${searchQuery}". Esc clears the search.`
+      : 'Nothing watched yet. Click "+ add" and paste a pipeline, project or group link.'));
   }
   applyBusy();
 }
@@ -622,6 +632,21 @@ function setupForm() {
 
 let timer = null;
 
+function setupSearch() {
+  const input = $('search');
+  input.addEventListener('input', () => {
+    searchQuery = input.value.trim();
+    render(lastEntries);
+  });
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      input.value = '';
+      searchQuery = '';
+      render(lastEntries);
+    }
+  });
+}
+
 function setupSort() {
   const select = $('sort');
   select.value = sortMode();
@@ -650,6 +675,7 @@ function setupAutoRefresh() {
 }
 
 setupForm();
+setupSearch();
 setupSort();
 setupAutoRefresh();
 refresh();

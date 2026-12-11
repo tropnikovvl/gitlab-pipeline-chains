@@ -221,3 +221,32 @@ export function elapsed(startedAt, finishedAt, now = Date.now()) {
   const end = finishedAt ? Date.parse(finishedAt) : now;
   return Math.max(0, Math.round((end - Date.parse(startedAt)) / 1000));
 }
+
+// ---------- search ----------
+
+function chainNodes(node) {
+  return [node, ...node.children.flatMap(chainNodes)];
+}
+
+// Text a lane can be found by: watched project and ref, group, and every pipeline of its chain
+// (project, ref, status), so "deploy" also finds the lane that shows deploy inside its chain.
+function searchText(entry) {
+  const { watch } = entry;
+  const parts = [watch.project, watch.group?.path, watch.ref?.name, watch.ref?.type === 'latest-tag' ? 'latest tag' : null];
+  if (entry.chain) {
+    for (const n of chainNodes(entry.chain)) {
+      if (n.kind === 'pipeline') parts.push(n.project, n.ref, n.status);
+      else parts.push(n.label);
+    }
+  }
+  if (entry.error) parts.push(entry.error);
+  return parts.filter(Boolean).join('\n').toLowerCase();
+}
+
+// Every word of the query must appear somewhere in the lane's text. An empty query matches all.
+export function matchesSearch(entry, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const text = searchText(entry);
+  return words.every((w) => text.includes(w));
+}
