@@ -1,0 +1,148 @@
+// Runs the real app (src/app.js, public/) against a fake GitLab with fixed data, on a random port.
+//
+// Fake data:
+//   group "top"
+//     top/app                 success
+//     top/e2e/backend         failed, triggers top/e2e/deploy
+//     top/e2e/deploy          failed
+//     top/e2e/inner/web       running, started 90 s ago
+//     top/refs/gateway        success, triggers top/refs/orders
+//     top/refs/orders         success
+//   solo/app (standalone)     branches main and develop, tags v1 and v2 (v2 is the newest)
+
+import http from 'node:http';
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createApp } from '../../src/app.js';
+import { GitlabAuthError, GitlabNotFoundError } from '../../src/gitlab-client.js';
+import { pipeline, job, link, fakeGraphqlClient } from '../../test/fixtures/pipelines.js';
+
+const PUBLIC = fileURLToPath(new URL('../../public/', import.meta.url));
+
+const GROUP_PROJECTS = ['top/app', 'top/e2e/backend', 'top/e2e/deploy', 'top/e2e/inner/web', 'top/refs/gateway', 'top/refs/orders'];
+
+// iid of the latest pipeline for each project and ref.
+const LATEST = {
+  'top/app': { main: 1 },
+  'top/e2e/backend': { main: 2 },
+  'top/e2e/deploy': { main: 3 },
+  'top/e2e/inner/web': { main: 4 },
+  'top/refs/gateway': { main: 5 },
+  'top/refs/orders': { main: 6 },
+  'solo/app': { main: 10, develop: 11, v1: 12, v2: 13 },
+};
+
+const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+
+function withTimes(p, { started = 10, finished = 9 } = {}) {
+  return { ...p, startedAt: minutesAgo(started), finishedAt: finished === null ? null : minutesAgo(finished), createdAt: minutesAgo(started) };
+}
+
+function simple(project, iid, status = 'SUCCESS', extra = {}, times = {}) {
+  return withTimes(pipeline({ project, iid, status, stages: ['build'], jobs: [job('build', 'build', status)], ...extra }), times);
+}
+
+function pipelines() {
+  return [
+    simple('top/app', 1, 'SUCCESS', {}, { started: 30, finished: 29 }),
+    withTimes(pipeline({
+      project: 'top/e2e/backend', iid: 2, status: 'FAILED', stages: ['build', 'deploy'],
+      jobs: [job('compile', 'build', 'SUCCESS'), job('trigger-deploy', 'deploy', 'FAILED', { bridge: true, downstream: link('top/e2e/deploy', 3) })],
+    }), { started: 5, finished: 3 }),
+    simple('top/e2e/deploy', 3, 'FAILED', { source: 'pipeline', upstream: link('top/e2e/backend', 2) }, { started: 4, finished: 3 }),
+    simple('top/e2e/inner/web', 4, 'RUNNING', {}, { started: 1.5, finished: null }),
+    withTimes(pipeline({
+      project: 'top/refs/gateway', iid: 5, stages: ['build', 'deploy'],
+      jobs: [job('build', 'build', 'SUCCESS'), job('orders', 'deploy', 'SUCCESS', { bridge: true, downstream: link('top/refs/orders', 6) })],
+    }), { started: 60, finished: 58 }),
+    simple('top/refs/orders', 6, 'SUCCESS', { source: 'pipeline', upstream: link('top/refs/gateway', 5) }, { started: 59, finished: 58 }),
+    simple('solo/app', 10, 'SUCCESS', { ref: 'main' }, { started: 20, finished: 19 }),
+    simple('solo/app', 11, 'SUCCESS', { ref: 'develop' }, { started: 15, finished: 14 }),
+    simple('solo/app', 12, 'SUCCESS', { ref: 'v1' }, { started: 50, finished: 49 }),
+    simple('solo/app', 13, 'SUCCESS', { ref: 'v2' }, { started: 40, finished: 39 }),
+  ];
+}
+
+export const INITIAL_WATCHES = [
+  { id: 'grp', group: 'top' },
+  { id: 'solo', project: 'solo/app', ref: { type: 'branch', name: 'main' } },
+];
+
+export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'chains-ui-data-'));
+  const watchesPath = join(dir, 'watches.json');
+  await writeFile(watchesPath, JSON.stringify(watches));
+
+  // Tests change these to slow GitLab down or to make it reject the token.
+  const control = { delayMs: 0, authFail: false };
+  const gql = fakeGraphqlClient(pipelines());
+  const pause = () => new Promise((r) => setTimeout(r, control.delayMs));
+  const guard = async () => {
+    await pause();
+    if (control.authFail) throw new GitlabAuthError();
+  };
+
+  const client = {
+    async graphql(query, vars) {
+      await guard();
+      return gql.graphql(query, vars);
+    },
+    async rest(path, query = {}) {
+      await guard();
+      if (path === '/groups/top') return { id: 1, full_path: 'top' };
+      const m = path.match(/^\/projects\/([^/]+)(\/.*)?$/);
+      if (!m) throw new GitlabNotFoundError();
+      const project = decodeURIComponent(m[1]);
+      const rest = m[2] ?? '';
+      const latest = LATEST[project];
+      if (!latest) throw new GitlabNotFoundError();
+      if (rest === '') return { path_with_namespace: project, default_branch: 'main' };
+      const single = rest.match(/^\/pipelines\/(\d+)$/);
+      if (single) {
+        const ref = Object.keys(latest).find((r) => String(latest[r]) === single[1]);
+        if (!ref) throw new GitlabNotFoundError();
+        return { id: Number(single[1]), ref, tag: ref.startsWith('v') };
+      }
+      if (rest === '/pipelines') {
+        const iid = latest[query.ref ?? 'main'];
+        return iid ? [{ iid }] : [];
+      }
+      if (rest === '/repository/branches') {
+        return Object.keys(latest).filter((r) => !r.startsWith('v')).map((name) => ({ name, default: name === 'main' }));
+      }
+      if (rest === '/repository/tags') return Object.keys(latest).filter((r) => r.startsWith('v')).reverse().map((name) => ({ name }));
+      throw new GitlabNotFoundError();
+    },
+    async restPage(path) {
+      await guard();
+      if (path === '/groups/1/projects') {
+        return { data: GROUP_PROJECTS.map((p) => ({ path_with_namespace: p, default_branch: 'main' })), nextPage: null };
+      }
+      if (path === `/projects/${encodeURIComponent('solo/app')}/events`) {
+        return { data: [
+          { push_data: { ref_type: 'tag', ref: 'v2', action: 'created' } },
+          { push_data: { ref_type: 'tag', ref: 'v1', action: 'created' } },
+        ], nextPage: null };
+      }
+      return { data: [], nextPage: null };
+    },
+  };
+
+  const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
+  const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, cacheMs: 0 }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://localhost:${server.address().port}/`;
+
+  return {
+    url,
+    control,
+    readWatches: async () => JSON.parse(await readFile(watchesPath, 'utf8')),
+    async close() {
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}

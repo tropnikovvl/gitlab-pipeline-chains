@@ -8,6 +8,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:ui": "node --test e2e/ui/ui.spec.js",
+    "test:ui:live": "node --test e2e/ui/live.spec.js"
   }
 }

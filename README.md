@@ -20,4 +20,10 @@ The list of watched entries is stored in `watches.json`. You can edit this file 
 GitLab links two pipelines only when the trigger uses the `trigger:` keyword or the API with `CI_JOB_TOKEN`.
 A pipeline started with a project trigger token is shown as its own chain, with the mark "started by trigger token".
 
-Run the tests with `npm test`.
+## Tests
+
+- `npm test` runs the unit tests.
+- `npm run test:ui` opens the page in headless Chrome and drives it against the real server with a fake GitLab. It needs Google Chrome or Chromium. Set `CHROME_PATH` if Chrome is not in the usual place.
+- `npm run test:ui:live` checks the page against the gitlab.com test suites in `e2e/gitlab`. It needs `GITLAB_TOKEN` in `.env` and the suites set up and run once. One run costs about 40 GitLab API requests.
+
+The UI tests use no extra packages: they talk to Chrome over the DevTools protocol with the WebSocket client built into Node.
