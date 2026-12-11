@@ -27,3 +27,7 @@ test('foreign host throws', () => {
 test('empty path throws', () => {
   assert.throws(() => parseGitlabUrl('https://gitlab.com/', BASE), /does not point to a project/);
 });
+
+test('group link with /groups/ prefix', () => {
+  assert.deepEqual(parseGitlabUrl('https://gitlab.com/groups/a/b/-/shared', BASE), { project: 'a/b', pipelineId: null });
+});

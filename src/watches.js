@@ -1,14 +1,17 @@
 import { readFile, writeFile } from 'node:fs/promises';
 
-function validateWatch(w) {
-  if (!w || typeof w !== 'object') return 'is not an object';
-  if (typeof w.id !== 'string' || !w.id) return 'has no "id"';
-  if (typeof w.project !== 'string' || !w.project) return 'has no "project"';
-  const ref = w.ref;
+export function validateRef(ref) {
   if (!ref || typeof ref !== 'object') return 'has no "ref"';
   if (ref.type === 'latest-tag') return null;
   if (ref.type === 'branch' && typeof ref.name === 'string' && ref.name) return null;
   return 'has an invalid "ref": use {"type":"branch","name":"..."} or {"type":"latest-tag"}';
+}
+
+function validateWatch(w) {
+  if (!w || typeof w !== 'object') return 'is not an object';
+  if (typeof w.id !== 'string' || !w.id) return 'has no "id"';
+  if (typeof w.project !== 'string' || !w.project) return 'has no "project"';
+  return validateRef(w.ref);
 }
 
 export async function readWatches(path) {

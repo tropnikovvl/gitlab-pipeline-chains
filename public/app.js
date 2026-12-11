@@ -233,8 +233,14 @@ function setupForm() {
       const res = await fetch('/api/watches', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
+      const result = await res.json();
       if (!res.ok) {
-        errorBox.textContent = (await res.json()).error;
+        errorBox.textContent = result.error;
+        errorBox.hidden = false;
+        return;
+      }
+      if (!result.added.length) {
+        errorBox.textContent = `Nothing added. Already watched or without a default branch: ${result.skipped.join(', ')}`;
         errorBox.hidden = false;
         return;
       }

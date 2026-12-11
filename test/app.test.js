@@ -6,12 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
 import { createTagCache } from '../src/latest-pipeline.js';
-import { GitlabError, GitlabAuthError } from '../src/gitlab-client.js';
+import { GitlabError, GitlabAuthError, GitlabNotFoundError } from '../src/gitlab-client.js';
 import { standardChain, fakeGraphqlClient } from './fixtures/pipelines.js';
 
 const PUBLIC = new URL('../public/', import.meta.url).pathname;
 
-async function start({ watches = [], rest, raw } = {}) {
+async function start({ watches = [], rest, restPage, raw } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'app-'));
   const watchesPath = join(dir, 'watches.json');
   if (raw !== undefined) await writeFile(watchesPath, raw);
@@ -20,7 +20,7 @@ async function start({ watches = [], rest, raw } = {}) {
   const client = {
     graphql: gql.graphql,
     rest: async (path, query) => rest(path, query),
-    restPage: async () => ({ data: [], nextPage: null }),
+    restPage: async (path, query) => (restPage ? restPage(path, query) : { data: [], nextPage: null }),
   };
   const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
   const server = http.createServer(createApp({ config, client, tagCache: createTagCache(), publicDir: PUBLIC }));
@@ -36,7 +36,8 @@ test('POST pipeline link on tag -> latest-tag watch', async (t) => {
   t.after(s.close);
   const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r/-/pipelines/5' });
   assert.equal(res.status, 201);
-  const w = await res.json();
+  const { added: [w], skipped } = await res.json();
+  assert.deepEqual(skipped, []);
   assert.equal(w.project, 'g/r');
   assert.deepEqual(w.ref, { type: 'latest-tag' });
   assert.equal(w.id.length, 8);
@@ -47,7 +48,7 @@ test('POST pipeline link on branch -> branch watch', async (t) => {
   const paths = [];
   const s = await start({ rest: (p) => { paths.push(p); return { tag: false, ref: 'develop' }; } });
   t.after(s.close);
-  const w = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r/-/pipelines/5' })).json();
+  const { added: [w] } = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r/-/pipelines/5' })).json();
   assert.deepEqual(w.ref, { type: 'branch', name: 'develop' });
   assert.equal(paths[0], '/projects/g%2Fr/pipelines/5');
 });
@@ -55,15 +56,78 @@ test('POST pipeline link on branch -> branch watch', async (t) => {
 test('POST project link -> default_branch', async (t) => {
   const s = await start({ rest: () => ({ default_branch: 'master' }) });
   t.after(s.close);
-  const w = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r' })).json();
+  const { added: [w] } = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r' })).json();
   assert.deepEqual(w.ref, { type: 'branch', name: 'master' });
 });
 
-test('POST with explicit ref skips lookup', async (t) => {
-  const s = await start({ rest: () => { throw new Error('must not call'); } });
+test('POST with explicit ref overrides the default branch', async (t) => {
+  const s = await start({ rest: () => ({ default_branch: 'master' }) });
   t.after(s.close);
-  const w = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r', ref: { type: 'latest-tag' } })).json();
+  const { added: [w] } = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r', ref: { type: 'latest-tag' } })).json();
   assert.deepEqual(w.ref, { type: 'latest-tag' });
+});
+
+test('POST invalid explicit ref -> 400', async (t) => {
+  const s = await start({ rest: () => ({ default_branch: 'master' }) });
+  t.after(s.close);
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r', ref: { type: 'branch', name: '' } });
+  assert.equal(res.status, 400);
+});
+
+test('POST same project and ref twice -> second is skipped', async (t) => {
+  const s = await start({ rest: () => ({ default_branch: 'main' }) });
+  t.after(s.close);
+  await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r' });
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { added: [], skipped: ['g/r'] });
+  assert.equal((await (await fetch(`${s.base}/api/watches`)).json()).length, 1);
+});
+
+const groupRest = (path) => {
+  if (path === '/projects/g%2Fgrp') throw new GitlabNotFoundError();
+  if (path === '/groups/g%2Fgrp') return { id: 77, full_path: 'g/grp' };
+  throw new Error('unexpected ' + path);
+};
+const groupPages = {
+  1: { data: [
+    { path_with_namespace: 'g/grp/api', default_branch: 'main' },
+    { path_with_namespace: 'g/grp/empty', default_branch: null },
+  ], nextPage: 2 },
+  2: { data: [{ path_with_namespace: 'g/grp/sub/web', default_branch: 'develop' }], nextPage: null },
+};
+
+test('POST group link -> one watch per project on its default branch', async (t) => {
+  const queries = [];
+  const s = await start({ rest: groupRest, restPage: (path, q) => { queries.push({ path, q }); return groupPages[q.page]; } });
+  t.after(s.close);
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/grp' });
+  assert.equal(res.status, 201);
+  const body = await res.json();
+  assert.deepEqual(body.added.map((w) => [w.project, w.ref]), [
+    ['g/grp/api', { type: 'branch', name: 'main' }],
+    ['g/grp/sub/web', { type: 'branch', name: 'develop' }],
+  ]);
+  assert.deepEqual(body.skipped, ['g/grp/empty']);
+  assert.equal(queries[0].path, '/groups/77/projects');
+  assert.equal(queries[0].q.include_subgroups, true);
+  assert.equal(queries[0].q.archived, false);
+});
+
+test('POST group link with latest-tag mode -> every project gets latest-tag', async (t) => {
+  const s = await start({ rest: groupRest, restPage: (_, q) => groupPages[q.page] });
+  t.after(s.close);
+  const body = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/groups/g/grp/-/shared', ref: { type: 'latest-tag' } })).json();
+  assert.equal(body.added.length, 3);
+  assert.ok(body.added.every((w) => w.ref.type === 'latest-tag'));
+});
+
+test('POST link to nothing visible -> 400', async (t) => {
+  const s = await start({ rest: () => { throw new GitlabNotFoundError(); } });
+  t.after(s.close);
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/none' });
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /No project or group "g\/none"/);
 });
 
 test('POST bad url -> 400', async (t) => {

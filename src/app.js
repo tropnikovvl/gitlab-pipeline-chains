@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { readWatches, writeWatches } from './watches.js';
+import { readWatches, writeWatches, validateRef } from './watches.js';
 import { parseGitlabUrl } from './gitlab-url.js';
-import { projectId, GitlabError, GitlabAuthError } from './gitlab-client.js';
+import { projectId, GitlabError, GitlabAuthError, GitlabNotFoundError } from './gitlab-client.js';
 import { findLatestPipeline } from './latest-pipeline.js';
 import { buildChain } from './chain.js';
 
@@ -41,14 +41,45 @@ async function readBody(req) {
 export function createApp({ config, client, tagCache, publicDir }) {
   const { watchesPath, gitlabUrl } = config;
 
-  async function resolveRef(parsed, ref) {
-    if (ref) return ref;
+  const MAX_GROUP_PAGES = 50;
+
+  // Returns [{ project, ref }] for a pipeline, project or group link.
+  // A group gives one entry per project; ref is null for a project without a default branch.
+  async function resolveTargets(parsed, ref) {
+    const encoded = projectId(parsed.project);
     if (parsed.pipelineId) {
-      const p = await client.rest(`/projects/${projectId(parsed.project)}/pipelines/${parsed.pipelineId}`);
-      return p.tag ? { type: 'latest-tag' } : { type: 'branch', name: p.ref };
+      if (ref) return [{ project: parsed.project, ref }];
+      const p = await client.rest(`/projects/${encoded}/pipelines/${parsed.pipelineId}`);
+      return [{ project: parsed.project, ref: p.tag ? { type: 'latest-tag' } : { type: 'branch', name: p.ref } }];
     }
-    const project = await client.rest(`/projects/${projectId(parsed.project)}`);
-    return { type: 'branch', name: project.default_branch };
+    const fromProject = (p) => ({
+      project: p.path_with_namespace ?? parsed.project,
+      ref: ref ?? (p.default_branch ? { type: 'branch', name: p.default_branch } : null),
+    });
+    try {
+      return [fromProject(await client.rest(`/projects/${encoded}`))];
+    } catch (e) {
+      if (!(e instanceof GitlabNotFoundError)) throw e;
+    }
+    let group;
+    try {
+      group = await client.rest(`/groups/${encoded}`);
+    } catch (e) {
+      if (e instanceof GitlabNotFoundError) {
+        throw new HttpError(400, `No project or group "${parsed.project}" is visible to the token`);
+      }
+      throw e;
+    }
+    const projects = [];
+    let page = 1;
+    for (let i = 0; i < MAX_GROUP_PAGES && page; i += 1) {
+      const { data, nextPage } = await client.restPage(`/groups/${group.id}/projects`, {
+        include_subgroups: true, archived: false, order_by: 'path', sort: 'asc', per_page: 100, page,
+      });
+      projects.push(...data);
+      page = nextPage;
+    }
+    return projects.map(fromProject);
   }
 
   async function addWatch(req, res) {
@@ -59,12 +90,26 @@ export function createApp({ config, client, tagCache, publicDir }) {
     } catch (e) {
       throw new HttpError(400, e.message);
     }
-    const ref = await resolveRef(parsed, body.ref);
-    const watch = { id: randomUUID().slice(0, 8), project: parsed.project, ref };
+    if (body.ref !== undefined && body.ref !== null) {
+      const problem = validateRef(body.ref);
+      if (problem) throw new HttpError(400, `Request ${problem}`);
+    }
+    const targets = await resolveTargets(parsed, body.ref ?? null);
     const list = await readWatches(watchesPath);
-    list.push(watch);
-    await writeWatches(watchesPath, list);
-    sendJson(res, 201, watch);
+    const same = (a, b) => a.project === b.project && JSON.stringify(a.ref) === JSON.stringify(b.ref);
+    const added = [];
+    const skipped = [];
+    for (const t of targets) {
+      if (!t.ref || list.some((w) => same(w, t))) {
+        skipped.push(t.project);
+        continue;
+      }
+      const watch = { id: randomUUID().slice(0, 8), project: t.project, ref: t.ref };
+      list.push(watch);
+      added.push(watch);
+    }
+    if (added.length) await writeWatches(watchesPath, list);
+    sendJson(res, added.length ? 201 : 200, { added, skipped });
   }
 
   async function deleteWatch(res, id) {

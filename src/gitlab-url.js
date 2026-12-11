@@ -8,7 +8,8 @@ export function parseGitlabUrl(url, baseUrl) {
   }
   if (u.origin !== new URL(baseUrl).origin) throw fail();
   const [projectPart, rest = ''] = u.pathname.split('/-/');
-  const project = projectPart.replace(/^\/+|\/+$/g, '');
+  // Group pages live under /groups/<path>.
+  const project = projectPart.replace(/^\/+|\/+$/g, '').replace(/^groups\//, '');
   if (!project) throw fail();
   const m = rest.match(/^pipelines\/(\d+)/);
   return { project, pipelineId: m ? m[1] : null };

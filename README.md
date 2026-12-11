@@ -9,7 +9,8 @@ Each pipeline shows its jobs and their statuses. The page updates every 30 secon
 1. Create a personal access token on gitlab.com with the scope `read_api`.
 2. Copy `.env.example` to `.env` and put the token in `GITLAB_TOKEN`.
 3. Run `npm start` (Node.js 26 or later, no dependencies).
-4. Open http://localhost:3000 and click "+ add". Paste a link to a pipeline or a project.
+   For development, run `npm run dev`. Node restarts the server when `server.js` or a file in `src/` changes.
+4. Open http://localhost:3000 and click "+ add". Paste a link to a pipeline, a project or a group. A group link adds every project in the group and its subgroups.
 
 The list of watched entries is stored in `watches.json`. You can edit this file by hand.
 
