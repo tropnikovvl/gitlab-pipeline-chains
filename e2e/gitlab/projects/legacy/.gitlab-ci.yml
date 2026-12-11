@@ -1,0 +1,23 @@
+# Starts notify with a project trigger token. GitLab does not link these two pipelines.
+stages: [build, kick]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build legacy"]
+
+kick-notify:
+  stage: kick
+  image:
+    name: curlimages/curl:8.11.1
+    entrypoint: [""]
+  tags: [saas-linux-small-amd64]
+  script:
+    - >
+      curl --fail --silent --show-error -o /dev/null -X POST
+      --form "token=$NOTIFY_TRIGGER_TOKEN" --form ref=main
+      "$CI_API_V4_URL/projects/__GROUP_ENC__%2Fnotify/trigger/pipeline"

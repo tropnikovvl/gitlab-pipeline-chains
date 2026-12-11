@@ -1,0 +1,11 @@
+# Target of the skipped trigger in deploy, and of the trigger-token call in legacy.
+stages: [notify]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+send:
+  extends: .base
+  stage: notify
+  script: [echo "notify", sleep 3]

@@ -1,0 +1,23 @@
+# Tag pipelines for the "latest tag" mode. v1.0.0 is rerun after v1.1.0 on purpose.
+stages: [build, test, release]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build frontend"]
+
+e2e:
+  extends: .base
+  stage: test
+  script: [echo "e2e tests", sleep 15]
+
+release:
+  extends: .base
+  stage: release
+  rules:
+    - if: $CI_COMMIT_TAG
+  script: [echo "release $CI_COMMIT_TAG"]

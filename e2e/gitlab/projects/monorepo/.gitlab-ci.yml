@@ -1,0 +1,22 @@
+# Parent-child pipelines in one project.
+stages: [prepare, children]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+prepare:
+  extends: .base
+  stage: prepare
+  script: [echo "prepare"]
+
+child-api:
+  stage: children
+  trigger:
+    include: ci/api.yml
+    strategy: depend
+
+child-web:
+  stage: children
+  trigger:
+    include: ci/web.yml

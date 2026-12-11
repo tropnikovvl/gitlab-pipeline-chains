@@ -1,0 +1,34 @@
+# Root of a multi-project chain. Fans out to deploy and docs.
+stages: [build, test, deploy]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+compile:
+  extends: .base
+  stage: build
+  script: [echo "compiling backend", sleep 5]
+
+unit:
+  extends: .base
+  stage: test
+  script: [echo "unit tests", sleep 5]
+
+lint:
+  extends: .base
+  stage: test
+  script: [echo "lint"]
+
+trigger-deploy:
+  stage: deploy
+  trigger:
+    project: __GROUP__/deploy
+    branch: main
+    strategy: depend
+
+trigger-docs:
+  stage: deploy
+  trigger:
+    project: __GROUP__/docs
+    branch: main

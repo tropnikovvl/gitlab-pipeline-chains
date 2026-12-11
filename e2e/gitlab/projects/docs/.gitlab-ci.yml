@@ -1,0 +1,16 @@
+# Leaf of the chain. Always green.
+stages: [build, publish]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+mkdocs:
+  extends: .base
+  stage: build
+  script: [echo "build docs", sleep 5]
+
+pages:
+  extends: .base
+  stage: publish
+  script: [echo "publish docs"]

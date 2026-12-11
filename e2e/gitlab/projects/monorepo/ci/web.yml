@@ -1,0 +1,16 @@
+# Child pipeline: web
+stages: [build, test]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+web-build:
+  extends: .base
+  stage: build
+  script: [echo "build web", sleep 3]
+
+web-test:
+  extends: .base
+  stage: test
+  script: [echo "test web"]

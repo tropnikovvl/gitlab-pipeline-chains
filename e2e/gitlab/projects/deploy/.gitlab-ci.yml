@@ -1,0 +1,33 @@
+# Middle of the chain. apply-prod fails, so the manual trigger to notify is skipped.
+stages: [plan, apply, notify]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+plan-staging:
+  extends: .base
+  stage: plan
+  script: [echo "plan staging"]
+
+plan-prod:
+  extends: .base
+  stage: plan
+  script: [echo "plan prod"]
+
+apply-staging:
+  extends: .base
+  stage: apply
+  script: [echo "apply staging", sleep 5]
+
+apply-prod:
+  extends: .base
+  stage: apply
+  script: [echo "apply prod fails on purpose", exit 1]
+
+trigger-notify:
+  stage: notify
+  when: manual
+  trigger:
+    project: __GROUP__/notify
+    branch: main
