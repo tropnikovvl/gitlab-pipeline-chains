@@ -282,6 +282,7 @@ function renderBranchHead(set, members, hidden) {
     set.error ? el('span', { class: 'lane-error' }, set.error) : null,
     el('span', { class: 'actions' },
       excluded.length ? el('button', { type: 'button', onclick: toggleList }, `${excluded.length} hidden ${listOpen ? '▴' : '▾'}`) : null,
+      lanesButton(members),
       foldButton(set.id, 'branches'),
       el('button', {
         type: 'button',
@@ -326,6 +327,18 @@ function memberStatus(members) {
   return parts.length ? el('span', { class: 'member-status' }, ...parts) : null;
 }
 
+// Folds the graphs of the given lanes into one-line rows, or opens them again.
+// The group, subgroup or project around them stays open.
+function lanesButton(members) {
+  const ids = members.filter((m) => m.chain).map((m) => m.watch.id);
+  if (!ids.length) return null;
+  const anyOpen = ids.some((id) => !isCollapsed(id));
+  return el('button', {
+    type: 'button', title: anyOpen ? 'Collapse the lanes to one line each' : 'Expand the lanes',
+    onclick: () => { ids.forEach((id) => setCollapsed(id, anyOpen)); render(lastEntries); },
+  }, anyOpen ? 'lanes ▴' : 'lanes ▾');
+}
+
 function foldButton(groupId, sub) {
   const folded = isFolded(groupId, sub);
   return el('button', {
@@ -343,6 +356,7 @@ function renderSubgroupHead(group, sub, members, hidden) {
     ].filter(Boolean).join(' · ')),
     memberStatus(members),
     el('span', { class: 'actions' },
+      lanesButton(members),
       foldButton(group.id, sub),
       el('button', { type: 'button', title: 'Hide this subgroup; the group header lists it under hidden', onclick: () => removeSubgroup(group, sub) }, 'hide')));
 }
@@ -366,6 +380,7 @@ function renderGroupHead(group, hidden, members = []) {
     group.error ? el('span', { class: 'lane-error' }, group.error) : null,
     el('span', { class: 'actions' },
       excluded.length ? el('button', { type: 'button', onclick: toggleList }, `${excluded.length} hidden ${listOpen ? '▴' : '▾'}`) : null,
+      lanesButton(members),
       foldButton(group.id),
       el('button', { type: 'button', onclick: () => removeGroup(group) }, 'remove group')));
   if (!listOpen) return [head];
@@ -568,7 +583,20 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
       ? `No lanes match "${searchQuery}". Esc clears the search.`
       : 'Nothing watched yet. Click "+ add" and paste a pipeline, project or group link.'));
   }
+  updateLanesToggle();
   applyBusy();
+}
+
+// The header button works on the lanes drawn right now, so during a search only on the found ones.
+function updateLanesToggle() {
+  const ids = [...document.querySelectorAll('.lane[data-watch]')]
+    .filter((l) => l.querySelector('.graph, .lane-line'))
+    .map((l) => l.dataset.watch);
+  const button = $('lanes-toggle');
+  const anyOpen = ids.some((id) => !isCollapsed(id));
+  button.hidden = !ids.length;
+  button.textContent = anyOpen ? 'collapse lanes' : 'expand lanes';
+  button.onclick = () => { ids.forEach((id) => setCollapsed(id, anyOpen)); render(lastEntries); };
 }
 
 function showRateLimit(until) {

@@ -110,6 +110,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 - Lanes: one per watch, or per group member, or per active branch. A lane header has the name, the ref picker ▾, a summary, collapse and hide or remove. Graph nodes have a ↻ that refreshes the whole chain of the lane.
 - Groups are drawn as an indented tree of subgroups. Groups, subgroups and active-branches projects fold, and show a status summary.
+- "collapse lanes" in the header turns the graphs of all drawn lanes into one-line rows. Groups stay open. "lanes ▴" / "lanes ▾" in a group, subgroup or active-branches header does the same for the lanes under it. "collapse" in those headers hides the lanes completely.
 - Lanes whose chain starts at the same root pipeline are shown once. The kept lane is the one that watches the root project and lists the others ("also covers").
 - Active branches: a project header, then a lane per branch. The default branch is always first.
 - Sort modes: as added, newest first, problems first, name. Sorting works on each level of the tree.

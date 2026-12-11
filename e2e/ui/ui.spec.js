@@ -224,3 +224,28 @@ test('all active branches: a project header with a lane per branch; a branch hid
   await page.eval(() => document.querySelector('.hidden-item button').click());
   await page.waitFor(() => document.querySelectorAll('.branch-block .lane').length === 2);
 });
+
+test('collapse lanes in the header folds every lane graph but keeps groups open', { skip }, async () => {
+  const state = () => page.eval(() => ({
+    graphs: document.querySelectorAll('.lane .graph').length,
+    lines: document.querySelectorAll('.lane .lane-line').length,
+    subgroups: document.querySelectorAll('.subgroup-head').length,
+    button: document.getElementById('lanes-toggle').textContent,
+  }));
+  assert.deepEqual(await state(), { graphs: 5, lines: 0, subgroups: 3, button: 'collapse lanes' });
+  await page.eval(() => document.getElementById('lanes-toggle').click());
+  assert.deepEqual(await state(), { graphs: 0, lines: 5, subgroups: 3, button: 'expand lanes' });
+  await page.eval(() => document.getElementById('lanes-toggle').click());
+  assert.deepEqual(await state(), { graphs: 5, lines: 0, subgroups: 3, button: 'collapse lanes' });
+});
+
+test('lanes ▴ in a subgroup header folds only the lanes of that subgroup', { skip }, async () => {
+  await page.eval(() => {
+    const head = [...document.querySelectorAll('.subgroup-head')].find((h) => h.querySelector('.subgroup-name').textContent === 'e2e');
+    [...head.querySelectorAll('button')].find((b) => b.textContent === 'lanes ▴').click();
+  });
+  const collapsed = await page.eval(() => [...document.querySelectorAll('.lane')]
+    .filter((l) => l.querySelector('.lane-line')).map((l) => l.querySelector('.name').textContent.trim()));
+  assert.deepEqual(collapsed, ['✗ backend /', '◐ web /']);
+  assert.equal(await page.eval(() => document.querySelectorAll('.subgroup-head').length), 3);
+});
