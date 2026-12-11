@@ -102,7 +102,6 @@ button:disabled { opacity: 0.5; cursor: progress; }
 
 .subgroup-head { display: flex; gap: 10px; align-items: center; margin: 14px 0 2px; padding: 4px 10px; border-left: 3px solid var(--border); font-size: 13px; }
 .subgroup-head .subgroup-name { font-weight: 700; }
-.subgroup-head .subgroup-path { font-weight: 400; color: #8c959f; }
 
 .subgroup-head .actions { margin-left: auto; display: flex; gap: 6px; }
 .subgroup-head .actions button { font-size: 12px; line-height: 18px; padding: 3px 10px; }

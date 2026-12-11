@@ -245,8 +245,7 @@ function foldButton(groupId, sub) {
 
 function renderSubgroupHead(group, sub, members, hidden) {
   return el('div', { class: 'subgroup-head' },
-    el('span', { class: 'subgroup-name' }, sub.split('/').pop(), ' ',
-      el('span', { class: 'subgroup-path' }, `${group.path}/${sub}`)),
+    el('span', { class: 'subgroup-name', title: `${group.path}/${sub}` }, sub.split('/').pop()),
     el('span', { class: 'muted' }, [
       `${members.length} projects`,
       hidden ? `${hidden} shown in another lane` : null,
