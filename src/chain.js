@@ -137,24 +137,24 @@ export async function buildChain(client, start, baseUrl, cache = new Map()) {
   const expand = async (raw, depth) => {
     visited.add(raw.id);
     const { node, triggers } = normalizePipeline(raw, baseUrl);
-    for (const t of triggers) {
-      let child;
+    // Children of one node load in parallel; the results keep the order of the trigger jobs.
+    const children = await Promise.all(triggers.map(async (t) => {
       if (!t.downstream) {
-        child = t.status === 'success'
+        return t.status === 'success'
           ? stub('no-access', 'No access to the triggered pipeline', t.status)
           : stub('not-created', t.name, t.status);
-      } else if (depth + 1 > MAX_DEPTH) {
-        child = stub('depth-limit', t.name, t.status);
-      } else {
-        const childRaw = await load(t.downstream);
-        if (!childRaw) child = stub('no-access', 'No access to the triggered pipeline', t.status);
-        else if (visited.has(childRaw.id)) child = stub('depth-limit', t.name, t.status);
-        else child = await expand(childRaw, depth + 1);
       }
+      if (depth + 1 > MAX_DEPTH) return stub('depth-limit', t.name, t.status);
+      const childRaw = await load(t.downstream);
+      if (!childRaw) return stub('no-access', 'No access to the triggered pipeline', t.status);
+      if (visited.has(childRaw.id)) return stub('depth-limit', t.name, t.status);
+      return expand(childRaw, depth + 1);
+    }));
+    triggers.forEach((t, i) => {
       const [si, ji] = t.jobIndexPath;
-      node.stages[si].jobs[ji].childIndex = node.children.length;
-      node.children.push(child);
-    }
+      node.stages[si].jobs[ji].childIndex = i;
+    });
+    node.children = children;
     return node;
   };
 

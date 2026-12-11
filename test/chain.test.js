@@ -166,3 +166,30 @@ test('a shared cache loads each pipeline once across chains', async () => {
   ]);
   assert.equal(c.calls.length, 3);
 });
+
+test('child pipelines of one node load in parallel, order kept', async () => {
+  const children = ['c1', 'c2', 'c3'];
+  const list = [
+    pipeline({
+      project: 'g/root', iid: 1, stages: ['s'],
+      jobs: children.map((c, i) => job(`trg-${c}`, 's', 'SUCCESS', { bridge: true, downstream: link(`g/${c}`, i + 2) })),
+    }),
+    ...children.map((c, i) => pipeline({ project: `g/${c}`, iid: i + 2, source: 'pipeline', upstream: link('g/root', 1), stages: ['s'], jobs: [] })),
+  ];
+  const inner = fakeGraphqlClient(list);
+  let active = 0;
+  let peak = 0;
+  const slow = {
+    async graphql(q, v) {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 20));
+      active -= 1;
+      return inner.graphql(q, v);
+    },
+  };
+  const { root } = await buildChain(slow, { project: 'g/root', iid: '1' }, BASE);
+  assert.equal(peak, 3);
+  assert.deepEqual(root.children.map((n) => n.project), ['g/c1', 'g/c2', 'g/c3']);
+  assert.deepEqual(root.stages[0].jobs.map((j) => j.childIndex), [0, 1, 2]);
+});
