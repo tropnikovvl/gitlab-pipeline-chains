@@ -63,39 +63,51 @@ function firstPipeline(node) {
 
 function refreshButton(watchId, cls, label) {
   return el('button', {
-    type: 'button', class: cls, title: 'Refresh this chain now',
-    onclick: (ev) => refreshLane(watchId, ev.currentTarget),
+    type: 'button', class: `refresh-button ${cls}`.trim(), title: 'Refresh this chain now',
+    onclick: () => refreshLane(watchId),
   }, el('span', { class: 'spin-icon' }, '↻'), label);
 }
 
 // ---------- refresh indicator ----------
 
-// Lanes that wait for the server get the class "refreshing": the ↻ icons spin and the graph fades.
-// The indicator appears only after BUSY_DELAY_MS, so fast answers from the server cache do not blink.
+// While a request waits for the server, its refresh buttons are disabled at once: a full refresh
+// (page load, auto refresh, global button) disables every refresh button, a lane refresh disables
+// the buttons of that lane. Lanes also get the class "refreshing" (spinning ↻, faded graph), but only
+// after BUSY_DELAY_MS, so fast answers from the server cache do not blink.
 const BUSY_DELAY_MS = 200;
-const busyLanes = new Map();
-let busyAll = 0;
+const pending = { all: 0, lanes: new Map() };
+const shown = { all: 0, lanes: new Map() };
+
+const count = (state, watchId) => state.all + (watchId ? state.lanes.get(watchId) ?? 0 : 0);
 
 function applyBusy() {
-  document.querySelector('.top').classList.toggle('refreshing', busyAll > 0);
+  const top = document.querySelector('.top');
+  top.classList.toggle('refreshing', shown.all > 0);
+  $('refresh-all').disabled = pending.all > 0;
   for (const lane of document.querySelectorAll('.lane[data-watch]')) {
-    lane.classList.toggle('refreshing', busyAll > 0 || (busyLanes.get(lane.dataset.watch) ?? 0) > 0);
+    const id = lane.dataset.watch;
+    lane.classList.toggle('refreshing', count(shown, id) > 0);
+    const locked = count(pending, id) > 0;
+    for (const button of lane.querySelectorAll('.refresh-button')) button.disabled = locked;
   }
 }
 
+function bump(state, watchId, delta) {
+  if (watchId === null) state.all += delta;
+  else state.lanes.set(watchId, (state.lanes.get(watchId) ?? 0) + delta);
+  applyBusy();
+}
+
 async function showBusy(watchId, task) {
-  const change = (delta) => {
-    if (watchId === null) busyAll += delta;
-    else busyLanes.set(watchId, (busyLanes.get(watchId) ?? 0) + delta);
-    applyBusy();
-  };
-  let shown = false;
-  const timer = setTimeout(() => { shown = true; change(1); }, BUSY_DELAY_MS);
+  bump(pending, watchId, 1);
+  let visible = false;
+  const timer = setTimeout(() => { visible = true; bump(shown, watchId, 1); }, BUSY_DELAY_MS);
   try {
     return await task();
   } finally {
     clearTimeout(timer);
-    if (shown) change(-1);
+    if (visible) bump(shown, watchId, -1);
+    bump(pending, watchId, -1);
   }
 }
 
@@ -236,8 +248,7 @@ function showRateLimit(until) {
 const stamp = () => { $('updated').textContent = `updated ${new Date().toLocaleTimeString('en-GB')}`; };
 
 // Rebuilds one chain on the server, past its cache, and redraws only that lane.
-async function refreshLane(watchId, button) {
-  if (button) button.disabled = true;
+async function refreshLane(watchId) {
   try {
     const res = await showBusy(watchId, () => fetch(`/api/chains/${encodeURIComponent(watchId)}/refresh`, { method: 'POST' }));
     if (res.status === 401 || res.status === 404) return refresh();
@@ -249,29 +260,19 @@ async function refreshLane(watchId, button) {
     stamp();
   } catch {
     $('offline').hidden = false;
-    if (button) button.disabled = false;
   }
 }
 
 let inFlight = null;
-let freshQueued = false;
 
-// A click on the global button always gets its own fresh run: when an auto refresh
-// is in flight, the fresh run starts right after it. The button stays disabled until done.
-async function refresh(fresh = false, button = null) {
-  if (inFlight) {
+// One full refresh at a time. Its refresh buttons stay disabled until it ends (see applyBusy).
+// A fresh request that arrives during another refresh runs right after it.
+async function refresh(fresh = false) {
+  while (inFlight) {
     if (!fresh) return inFlight;
-    freshQueued = true;
-    if (button) button.disabled = true;
     await inFlight;
-    if (!freshQueued) return inFlight;
   }
-  freshQueued = false;
-  if (button) button.disabled = true;
-  inFlight = load(fresh).finally(() => {
-    inFlight = null;
-    if (button) button.disabled = false;
-  });
+  inFlight = load(fresh).finally(() => { inFlight = null; });
   return inFlight;
 }
 
@@ -363,7 +364,7 @@ function setupAutoRefresh() {
     localStorage.setItem('refreshSec', select.value);
     schedule();
   });
-  $('refresh-all').addEventListener('click', (ev) => refresh(true, ev.currentTarget));
+  $('refresh-all').addEventListener('click', () => refresh(true));
   schedule();
 }
 
