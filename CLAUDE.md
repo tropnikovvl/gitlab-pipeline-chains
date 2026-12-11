@@ -109,9 +109,9 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 ## Server behavior
 
-- `/api/chains` is computed once for all tabs and kept for `CACHE_SEC` (20 s), counted from the end of the refresh. While a refresh runs, all requests wait for it, so a refresh slower than the cache time does not start the next one at once. Lanes of one refresh share loaded pipelines.
+- `/api/chains` is computed once for all tabs and kept for `CACHE_SEC` (20 s), counted from the end of the refresh. While a refresh runs, all requests wait for it, so a refresh slower than the cache time does not start the next one at once. `fresh=1` and a change of `watches.json` start a new refresh at once, which can run next to an older one. Each full refresh has a number, and only the newest one writes the lane state (`lastGood`, `checks`) and prunes it. Lanes of one refresh share loaded pipelines.
 - A refresh first finds the start pipeline of every lane in batched lookup queries (`LOOKUP_BATCH` = 20 lanes per query). A latest-tag lane reads its tag name first; the name is kept for 5 min. Active-branches lanes are read in batched branch queries (`BRANCH_BATCH` = 12 projects per query) on every refresh; their branch lanes need no lookup.
-- Finding one lane (lane refresh, ref picker) and a 429 pause reuse the last branch lists and ask GitLab nothing new for them. A failed branch read keeps the last list, and a 429 there still starts the pause.
+- Finding one lane (lane refresh, ref picker) and a 429 pause reuse the last branch lists and ask GitLab nothing new for them. A failed branch or group read keeps the last list, and a 429 there still starts the pause.
 - A lane whose GitLab call fails (timeout, 5xx, a failed batch) keeps its last chain with the label "old data". A 404 still shows its error.
 - `stats.gitlabRequests` counts the calls of one response through `AsyncLocalStorage`, so responses that run at the same time do not mix their counts.
 - The state of a lane (`lastGood`, `checks`) is dropped when the lane is gone after a full refresh.
@@ -136,7 +136,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - Sort modes: as added, newest first, problems first, name. Sorting works on each level of the tree.
 - Search matches the project, ref, group and every pipeline in the chain. All words must match. Folds are ignored while searching.
 - Auto refresh does not run while the tab is hidden. When the tab is shown again and the last refresh is older than one interval, a refresh starts at once.
-- "no connection to the server" means only that the request failed. An error while drawing the data shows its message in the banner and goes to the browser console.
+- "no connection to the server" means only that the request failed. A server error shows the server message in the banner. An error while drawing the data shows its message in the banner and goes to the browser console.
 - Refresh buttons are disabled while their request runs. The spinner and the faded graph appear only after 200 ms.
 - Durations come from `startedAt`/`finishedAt`. Running ones count up every second on the page.
 

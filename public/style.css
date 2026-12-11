@@ -102,7 +102,7 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .group-head { display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: #eaeef2; border-bottom: 1px solid #afb8c1; border-radius: 4px 7px 0 0; font-size: 13px; }
 .group-block.folded .group-head { border-bottom: 0; border-radius: 4px 7px 7px 4px; }
 .group-body { padding: 0 12px 8px; }
-.group-body .lane:last-child { border-bottom: 0; }
+.group-body > .lane:last-child, .subgroup-body > .lane:last-child { border-bottom: 0; }
 .group-block + .lane, .group-block + .branch-block { margin-top: 16px; }
 .group-head .group-name { font-weight: 700; font-size: 14px; }
 .group-head .actions { margin-left: auto; }

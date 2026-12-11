@@ -141,3 +141,23 @@ test('clear() forces a new read but keeps the last list if that read fails', asy
   assert.equal((await resolver.projects('g/grp')).length, 3);
   assert.equal(calls.list, 2);
 });
+
+test('a 429 on a list read keeps the last list and still reports Retry-After', async () => {
+  let t = 0;
+  let fail = false;
+  const resolver = createGroupResolver({
+    client: groupClient((q) => {
+      if (fail) { const e = new GitlabError('GitLab responded 429', 429); e.retryAfterSec = 30; throw e; }
+      return twoProjects[q.page];
+    }),
+    ttlMs: 1000, now: () => t,
+  });
+  const watch = [{ id: 'g1', group: 'g/grp' }];
+  const first = await expandWatches(watch, resolver);
+  fail = true;
+  t = 5000;
+  const { lanes, groups } = await expandWatches(watch, resolver);
+  assert.equal(lanes.length, first.lanes.length);
+  assert.equal(groups[0].retryAfterSec, 30);
+  assert.equal(groups[0].error, null);
+});

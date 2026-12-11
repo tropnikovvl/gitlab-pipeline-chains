@@ -643,7 +643,12 @@ async function refreshLane(watchId) {
   }
   $('offline').hidden = true;
   try {
-    if (!res.ok) throw new Error(body.error ?? `Server error ${res.status}`);
+    if (!res.ok) {
+      const banner = $('auth-banner');
+      banner.textContent = body.error ?? `Server error ${res.status}`;
+      banner.hidden = false;
+      return;
+    }
     render(lastEntries.map((e) => (e.watch.id === watchId ? body.entry : e)));
     showRateLimit(body.rateLimitedUntil);
     stamp(body.stats);

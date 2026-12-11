@@ -17,6 +17,8 @@ export function parseMemberId(id) {
 // If a later read fails, the last list stays in use.
 export function createGroupResolver({ client, ttlMs = DEFAULT_TTL_MS, now = Date.now }) {
   const cache = new Map();
+  // Retry-After of the last read of a path that got 429 and fell back to the last list.
+  const waits = new Map();
 
   async function read(path) {
     const group = await client.rest(`/groups/${projectId(path)}`);
@@ -39,11 +41,19 @@ export function createGroupResolver({ client, ttlMs = DEFAULT_TTL_MS, now = Date
       try {
         const projects = await read(path);
         cache.set(path, { at: now(), projects });
+        waits.delete(path);
         return projects;
       } catch (e) {
-        if (hit && !(e instanceof GitlabAuthError)) return hit.projects;
+        if (hit && !(e instanceof GitlabAuthError)) {
+          if (e.retryAfterSec) waits.set(path, e.retryAfterSec);
+          return hit.projects;
+        }
         throw e;
       }
+    },
+    // Seconds GitLab asked to wait when the last read of path fell back to the cached list.
+    retryAfter(path) {
+      return waits.get(path) ?? null;
     },
     forget(path) {
       cache.delete(path);
@@ -72,6 +82,9 @@ export async function expandWatches(list, resolver) {
     let projects;
     try {
       projects = await resolver.projects(w.group);
+      // The last list is in use, but a 429 still reports its wait, so the server pauses GitLab calls.
+      const wait = resolver.retryAfter?.(w.group);
+      if (wait) info.retryAfterSec = wait;
     } catch (e) {
       if (e instanceof GitlabAuthError) throw e;
       info.error = e.message;

@@ -253,7 +253,8 @@ export async function buildChain(client, start, baseUrl, source = createPipeline
   const startPromise = load(start);
   for (const ref of known) load(ref).catch(() => {});
 
-  const startRaw = await startPromise;  if (!startRaw) throw new GitlabNotFoundError(`Pipeline ${start.project} #${start.iid} not found`);
+  const startRaw = await startPromise;
+  if (!startRaw) throw new GitlabNotFoundError(`Pipeline ${start.project} #${start.iid} not found`);
 
   // Walk up to the root.
   let rootRaw = startRaw;

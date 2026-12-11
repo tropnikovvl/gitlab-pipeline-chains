@@ -789,3 +789,57 @@ test('stats give the time of each stage of a refresh in ms', async (t) => {
   for (const v of Object.values(stats.ms)) assert.ok(Number.isInteger(v) && v >= 0);
   assert.ok(stats.ms.total >= stats.ms.chains);
 });
+
+test('a lane refresh during a running full refresh patches the list that the full refresh returns', async (t) => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let iid = 4812;
+  let lookups = 0;
+  const s = await start({ watches: [twoWatches[1]], rest: async () => {
+    lookups += 1;
+    // The full refresh still sees the old pipeline; the lane refresh sees that it is gone.
+    if (lookups === 1) { await gate; return [{ iid: 4812 }]; }
+    return iid ? [{ iid }] : [];
+  } });
+  t.after(s.close);
+  const full = getChains(s);
+  await new Promise((r) => setTimeout(r, 20));
+  iid = 0;
+  const one = await (await refreshOne(s, 'ok')).json();
+  assert.equal(one.entry.empty, true);
+  release();
+  await full;
+  // The next request inside the cache time gets the patched list and asks GitLab nothing.
+  const after = await getChains(s);
+  assert.equal(after.entries[0].empty, true);
+  assert.equal(lookups, 2);
+});
+
+test('an older refresh that ends after a newer one does not overwrite the lane state', async (t) => {
+  const list = [...standardChain(), pipeline({ project: 'group/backend', iid: 4813, stages: ['s'], jobs: [] })];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let fail = false;
+  const s = await start({
+    watches: [{ id: 'w', project: 'group/backend', ref: { type: 'branch', name: 'main' } }],
+    pipelines: list,
+    rest: async (p, q) => {
+      if (fail) throw new GitlabError('GitLab responded 502', 502);
+      if (q.ref === 'main') { await gate; return [{ iid: 4812 }]; }
+      return [{ iid: 4813 }];
+    },
+    options: { cacheMs: 0 },
+  });
+  t.after(s.close);
+  const old = getChains(s);
+  await new Promise((r) => setTimeout(r, 20));
+  await patchRef(s, 'w', { type: 'branch', name: 'develop' });
+  assert.equal((await (await fetch(`${s.base}/api/chains?fresh=1`)).json()).entries[0].chain.iid, '4813');
+  release();
+  await old;
+  fail = true;
+  // The lane fails now and falls back to its last chain: that must be develop's, from the newer refresh.
+  const [entry] = (await getChains(s)).entries;
+  assert.equal(entry.stale, true);
+  assert.equal(entry.chain.iid, '4813');
+});

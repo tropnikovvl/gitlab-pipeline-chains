@@ -268,6 +268,9 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   let cached = null;
   let blockedUntil = 0;
   const lastGood = new Map();
+  // Each full refresh gets a number. Only the newest one writes lane state, so an older refresh
+  // that ends later (after fresh=1 or a ref change) cannot overwrite newer data.
+  let generation = 0;
   // Per lane: { startIid, startUpdatedAt, checkedAt, finished } of the last full build.
   const checks = new Map();
 
@@ -304,7 +307,9 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   }
 
   // force: the lane refresh button and fresh=1 skip the reuse of a finished chain.
-  async function chainFor(lane, found, shared, { force = false } = {}) {
+  // gen: the number of the full refresh, or null for a lane refresh, which always writes.
+  async function chainFor(lane, found, shared, { force = false, gen = null } = {}) {
+    const current = () => gen === null || gen === generation;
     const { start: _, ...watch } = lane;
     try {
       if (found?.error) throw found.error;
@@ -320,6 +325,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       const known = check?.startIid === found.iid ? chainRefs(prev?.chain) : [];
       const { root, viaTriggerToken } = await buildChain(client, start, gitlabUrl, shared, { known });
       const entry = { watch, chain: root, error: null, viaTriggerToken, stale: false };
+      if (!current()) return entry;
       lastGood.set(watch.id, entry);
       checks.set(watch.id, { startIid: found.iid, startUpdatedAt: found.updatedAt, checkedAt: now(), finished: isFinished(root) });
       return entry;
@@ -359,6 +365,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   }
 
   async function buildAll(force, timing) {
+    generation += 1;
+    const gen = generation;
     const { lanes: list, groups, branchSets } = await readLanes({ timing });
     for (const g of [...groups, ...branchSets]) {
       if (g.retryAfterSec) blockedUntil = Math.max(blockedUntil, now() + g.retryAfterSec * 1000);
@@ -371,11 +379,13 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       const { remaining, resetAt } = client.stats();
       const saving = remaining !== null && remaining !== undefined && remaining < RESERVE && resetAt && now() < resetAt;
       const waits = (w) => saving && checks.get(w.id)?.finished && lastGood.has(w.id);
-      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force }, timing);
+      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force, gen }, timing);
       const byId = new Map(built.map((e) => [e.watch.id, e]));
       entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
       pipelineCache.sweep();
       // Lanes that are gone (removed, hidden, a branch without recent pipelines) drop their state.
+      // An older refresh has an older lane list, so only the newest one prunes.
+      if (gen !== generation) return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
       const ids = new Set(list.map((w) => w.id));
       for (const map of [lastGood, checks]) for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
     }
@@ -383,7 +393,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   }
 
   async function chains(res, fresh) {
-    // A fresh refresh also reads the project lists of groups and the active branches again.
+    // A fresh refresh also reads the project lists of groups and the latest tag names again.
+    // Active branches are read on every refresh.
     if (fresh) {
       groupResolver.clear();
       tagNames.clear();

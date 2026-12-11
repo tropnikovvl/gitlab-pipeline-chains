@@ -360,3 +360,15 @@ test('the header tooltip shows the time of each stage of the last refresh', { sk
   const title = await page.eval(() => document.getElementById('updated').title);
   assert.match(title, /^groups \d+ ms · branches \d+ ms · lookup \d+ ms · chains \d+ ms · total \d+ ms$/);
 });
+
+test('a server error of a lane refresh shows the server message', { skip }, async () => {
+  await page.eval(() => {
+    const real = window.fetch;
+    window.fetch = async (url, ...rest) => (String(url).endsWith('/refresh')
+      ? new Response(JSON.stringify({ error: 'watches.json: entry 0 has no "project"' }), { status: 500 })
+      : real(url, ...rest));
+    document.querySelector('.lane .refresh-button').click();
+  });
+  await page.waitFor(() => !document.getElementById('auth-banner').hidden);
+  assert.equal(await page.eval(() => document.getElementById('auth-banner').textContent), 'watches.json: entry 0 has no "project"');
+});
