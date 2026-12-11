@@ -127,3 +127,17 @@ test('excluding g/grp/a does not hide g/grp/ab', async () => {
   const { lanes } = await expandWatches([{ id: 'g1', group: 'g/grp', excluded: ['g/grp/a'] }], resolver);
   assert.deepEqual(lanes.map((l) => l.project), ['g/grp/ab']);
 });
+
+test('clear() forces a new read but keeps the last list if that read fails', async () => {
+  let fail = false;
+  const calls = { list: 0 };
+  const resolver = createGroupResolver({
+    client: groupClient((q) => { if (fail) throw new GitlabError('GitLab responded 429', 429); return twoProjects[q.page]; }, calls),
+    ttlMs: 60_000,
+  });
+  await resolver.projects('g/grp');
+  resolver.clear();
+  fail = true;
+  assert.equal((await resolver.projects('g/grp')).length, 3);
+  assert.equal(calls.list, 2);
+});

@@ -148,7 +148,7 @@ test('the ref picker switches a lane to a tag, and latest tag picks the newest t
     ${laneOf('solo/app')}.querySelector('.ref-picker').click();
     return new Promise((resolve) => setTimeout(() => resolve([...document.querySelectorAll('.ref-menu .ref-item, .ref-menu .ref-group')].map((x) => x.textContent)), 300));
   `));
-  assert.deepEqual(items, ['latest tag', 'Branches', 'main', 'develop', 'Tags', 'v2', 'v1']);
+  assert.deepEqual(items, ['latest tag', 'all active branches · 1 day', 'all active branches · 3 days', 'Branches', 'main', 'develop', 'Tags', 'v2', 'v1']);
   await page.eval(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
   assert.match(await pick('v1'), / · v1 · /);
   assert.deepEqual((await server.readWatches())[1].ref, { type: 'tag', name: 'v1' });
@@ -186,4 +186,28 @@ test('a rejected token shows the banner', { skip }, async () => {
     return !b.hidden && b.textContent;
   });
   assert.equal(banner, 'The token is invalid or lacks the read_api scope');
+});
+
+test('all active branches: a project header with a lane per branch; a branch hides and shows again', { skip }, async () => {
+  await page.eval(new Function(`${laneOf('solo/app')}.querySelector('.ref-picker').click();`));
+  await page.waitFor(() => document.querySelector('.ref-menu .ref-group'));
+  await page.eval(() => [...document.querySelectorAll('.ref-menu .ref-item')].find((b) => b.textContent === 'all active branches · 3 days').click());
+  const block = () => page.eval(() => {
+    const b = document.querySelector('.branch-block');
+    if (!b) return null;
+    return {
+      head: b.querySelector('.branches-head .muted').textContent,
+      lanes: [...b.querySelectorAll('.lane .name')].map((n) => n.textContent.trim()),
+    };
+  });
+  await page.waitFor(() => document.querySelectorAll('.branch-block .lane').length === 2 && !document.querySelector('.refresh-button:disabled'));
+  assert.deepEqual(await block(), { head: 'last 3 days · 2 branches', lanes: ['✓ main', '✓ develop'] });
+  assert.deepEqual((await server.readWatches())[1].ref, { type: 'active-branches', days: 3 });
+
+  await page.eval(() => [...[...document.querySelectorAll('.branch-block .lane')][1].querySelectorAll('button')].find((b) => b.textContent === 'hide').click());
+  await page.waitFor(() => document.querySelectorAll('.branch-block .lane').length === 1);
+  assert.deepEqual((await server.readWatches())[1].ref.excluded, ['develop']);
+  await page.eval(() => [...document.querySelectorAll('.branches-head button')].find((b) => b.textContent.startsWith('1 hidden')).click());
+  await page.eval(() => document.querySelector('.hidden-item button').click());
+  await page.waitFor(() => document.querySelectorAll('.branch-block .lane').length === 2);
 });

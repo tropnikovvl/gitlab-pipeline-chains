@@ -105,6 +105,9 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
         if (!ref) throw new GitlabNotFoundError();
         return { id: Number(single[1]), ref, tag: ref.startsWith('v') };
       }
+      if (rest === '/pipelines' && query.scope === 'branches') {
+        return Object.keys(latest).filter((r) => !r.startsWith('v')).map((ref) => ({ ref }));
+      }
       if (rest === '/pipelines') {
         const iid = latest[query.ref ?? 'main'];
         return iid ? [{ iid }] : [];

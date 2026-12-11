@@ -51,3 +51,12 @@ test('validateRef accepts a named tag and rejects a tag without a name', async (
   assert.equal(validateRef({ type: 'tag', name: 'v1' }), null);
   assert.match(validateRef({ type: 'tag' }), /invalid "ref"/);
 });
+
+test('validateRef accepts active-branches with a window of 1 to 365 days and an excluded list', async () => {
+  const { validateRef } = await import('../src/watches.js');
+  assert.equal(validateRef({ type: 'active-branches', days: 7 }), null);
+  assert.equal(validateRef({ type: 'active-branches', days: 30, excluded: ['a'] }), null);
+  assert.match(validateRef({ type: 'active-branches', days: 0 }), /invalid "ref"/);
+  assert.match(validateRef({ type: 'active-branches' }), /invalid "ref"/);
+  assert.match(validateRef({ type: 'active-branches', days: 7, excluded: [1] }), /invalid "ref"/);
+});

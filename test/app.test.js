@@ -486,3 +486,55 @@ test('a request with a foreign Host header is refused', async (t) => {
   assert.equal(await status(`127.0.0.1:${port}`), 200);
   assert.equal(await status(`[::1]:${port}`), 200);
 });
+
+// group/backend with active branches main and feature/x; both map to the standard chain fixture.
+const branchRest = (p, q) => {
+  if (p === '/projects/group%2Fbackend/pipelines' && q?.scope === 'branches') {
+    return [{ ref: 'main' }, { ref: 'feature/x' }];
+  }
+  if (p === '/projects/group%2Fbackend/pipelines') return [{ iid: 4812 }];
+  throw new Error('unexpected ' + p);
+};
+const activeWatch = [{ id: 'w1', project: 'group/backend', ref: { type: 'active-branches', days: 7 } }];
+
+test('GET /api/chains turns an active-branches watch into branch lanes and a branch set', async (t) => {
+  const s = await start({ watches: activeWatch, rest: branchRest });
+  t.after(s.close);
+  const { entries, branchSets } = await getChains(s);
+  assert.deepEqual(entries.map((e) => [e.watch.id, e.watch.ref.name]), [['w1 main', 'main'], ['w1 feature/x', 'feature/x']]);
+  assert.equal(entries[0].watch.parent.id, 'w1');
+  assert.equal(entries[1].chain.project, 'group/backend');
+  assert.deepEqual(branchSets.map((b) => [b.id, b.count]), [['w1', 2]]);
+});
+
+test('PATCH with an excluded branch hides that branch lane; refresh works for a branch lane', async (t) => {
+  const s = await start({ watches: activeWatch, rest: branchRest });
+  t.after(s.close);
+  const res = await patchRef(s, 'w1', { type: 'active-branches', days: 7, excluded: ['feature/x'] });
+  assert.equal(res.status, 200);
+  const { entries } = await getChains(s);
+  assert.deepEqual(entries.map((e) => e.watch.ref.name), ['main']);
+  const { entry } = await (await refreshOne(s, encodeURIComponent('w1 main'))).json();
+  assert.equal(entry.watch.ref.name, 'main');
+});
+
+test('the ref picker of an active-branches header lists the project refs', async (t) => {
+  const s = await start({ watches: activeWatch, rest: (p, q) => {
+    if (p === '/projects/group%2Fbackend/repository/branches') return [{ name: 'main', default: true }];
+    if (p === '/projects/group%2Fbackend/repository/tags') return [];
+    return branchRest(p, q);
+  } });
+  t.after(s.close);
+  const res = await fetch(`${s.base}/api/watches/w1/refs`);
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).branches, ['main']);
+});
+
+test('GET /api/chains?fresh=1 also reads the group project list again', async (t) => {
+  chainGroupProjects = ['group/backend'];
+  const s = await start({ watches: groupWatch, rest: chainGroupRest, restPage: chainGroupPage });
+  t.after(s.close);
+  assert.equal((await getChains(s)).entries.length, 1);
+  chainGroupProjects = ['group/backend', 'group/docs'];
+  assert.equal((await (await fetch(`${s.base}/api/chains?fresh=1`)).json()).entries.length, 2);
+});

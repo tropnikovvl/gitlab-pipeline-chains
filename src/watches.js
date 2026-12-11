@@ -4,6 +4,10 @@ export function validateRef(ref) {
   if (!ref || typeof ref !== 'object') return 'has no "ref"';
   if (ref.type === 'latest-tag') return null;
   if ((ref.type === 'branch' || ref.type === 'tag') && typeof ref.name === 'string' && ref.name) return null;
+  if (ref.type === 'active-branches' && Number.isInteger(ref.days) && ref.days >= 1 && ref.days <= 365
+    && (ref.excluded === undefined || (Array.isArray(ref.excluded) && ref.excluded.every((b) => typeof b === 'string')))) {
+    return null;
+  }
   return 'has an invalid "ref": use {"type":"branch","name":"..."}, {"type":"tag","name":"..."} or {"type":"latest-tag"}';
 }
 

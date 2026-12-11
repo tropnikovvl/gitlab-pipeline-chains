@@ -117,3 +117,8 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .hidden-item button { font-size: 12px; line-height: 18px; padding: 2px 10px; }
 
 #search { width: 220px; }
+
+.branches-head { border-left-color: var(--run); background: var(--bg-node); border-radius: 0 6px 6px 0; }
+.branches-head .ref-picker { font-size: 13px; }
+.branch-block > .lane, .branch-block > .branch-empty { margin-left: 22px; }
+.branch-empty { padding: 6px 0; font-size: 13px; }

@@ -7,6 +7,7 @@ import { projectId, GitlabError, GitlabAuthError, GitlabNotFoundError } from './
 import { findLatestPipeline } from './latest-pipeline.js';
 import { buildChain } from './chain.js';
 import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
+import { createBranchResolver, expandActiveBranches } from './branches.js';
 
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -50,13 +51,19 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
   const groupResolver = createGroupResolver({ client, ttlMs: groupTtlMs, now });
 
   // Lanes from watches.json: project watches as they are, group watches expanded to their projects.
+  const branchResolver = createBranchResolver({ client, now });
+
+  // Lanes from watches.json: groups expand to their projects, active-branches lanes to their branches.
   async function readLanes() {
-    return expandWatches(await readWatches(watchesPath), groupResolver);
+    const { lanes, groups } = await expandWatches(await readWatches(watchesPath), groupResolver);
+    const { lanes: expanded, branchSets } = await expandActiveBranches(lanes, branchResolver);
+    return { lanes: expanded, groups, branchSets };
   }
 
   async function findLane(id) {
-    const { lanes } = await readLanes();
-    const lane = lanes.find((l) => l.id === id);
+    const { lanes, branchSets } = await readLanes();
+    // An active-branches lane is not a lane itself after expansion; its branch set stands for it.
+    const lane = lanes.find((l) => l.id === id) ?? branchSets.find((b) => b.id === id);
     if (!lane) throw new HttpError(404, 'Watch not found');
     return lane;
   }
@@ -163,7 +170,11 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
     const body = await readBody(req);
     const problem = validateRef(body.ref);
     if (problem) throw new HttpError(400, `Request ${problem}`);
-    const ref = body.ref.type === 'latest-tag' ? { type: 'latest-tag' } : { type: body.ref.type, name: body.ref.name };
+    const { type, name, days, excluded } = body.ref;
+    let ref;
+    if (type === 'latest-tag') ref = { type };
+    else if (type === 'active-branches') ref = { type, days, ...(excluded?.length ? { excluded } : {}) };
+    else ref = { type, name };
     const member = parseMemberId(id);
     const { list, watch } = await findWatch(member ? member.groupId : id);
     if (member) watch.overrides = { ...watch.overrides, [member.project]: ref };
@@ -236,8 +247,8 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
   }
 
   async function computeChains() {
-    const { lanes: list, groups } = await readLanes();
-    for (const g of groups) {
+    const { lanes: list, groups, branchSets } = await readLanes();
+    for (const g of [...groups, ...branchSets]) {
       if (g.retryAfterSec) blockedUntil = Math.max(blockedUntil, now() + g.retryAfterSec * 1000);
     }
     let entries;
@@ -247,10 +258,15 @@ export function createApp({ config, client, publicDir, cacheMs = 20_000, groupTt
       const shared = new Map();
       entries = await Promise.all(list.map((w) => chainFor(w, shared)));
     }
-    return { entries, groups, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+    return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
   }
 
   async function chains(res, fresh) {
+    // A fresh refresh also reads the project lists of groups and the active branches again.
+    if (fresh) {
+      groupResolver.clear();
+      branchResolver.clear();
+    }
     if (fresh || !cached || now() - cached.at >= cacheMs) {
       const promise = computeChains();
       cached = { at: now(), promise };

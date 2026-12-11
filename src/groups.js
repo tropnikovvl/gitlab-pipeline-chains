@@ -48,6 +48,10 @@ export function createGroupResolver({ client, ttlMs = DEFAULT_TTL_MS, now = Date
     forget(path) {
       cache.delete(path);
     },
+    // Forces the next read; the old list stays as a fallback if that read fails.
+    clear() {
+      for (const hit of cache.values()) hit.at = -Infinity;
+    },
   };
 }
 

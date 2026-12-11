@@ -53,7 +53,9 @@ function setCollapsed(id, value) {
 }
 
 function refLabel(watch) {
-  return watch.ref.type === 'latest-tag' ? 'latest tag' : watch.ref.name;
+  if (watch.ref.type === 'latest-tag') return 'latest tag';
+  if (watch.ref.type === 'active-branches') return 'all active branches';
+  return watch.ref.name;
 }
 
 function firstPipeline(node) {
@@ -239,6 +241,66 @@ async function showHidden(group, path) {
 // Groups whose list of hidden projects and subgroups is open. A view state, kept only in memory.
 const openHiddenLists = new Set();
 
+const daysLabel = (n) => `${n} ${n === 1 ? 'day' : 'days'}`;
+
+// Hides or shows one branch of an active-branches project by changing the project's ref.
+async function setBranchHidden(set, branch, hide) {
+  const excluded = new Set(set.ref.excluded ?? []);
+  if (hide) excluded.add(branch);
+  else excluded.delete(branch);
+  const ref = { type: 'active-branches', days: set.ref.days, ...(excluded.size ? { excluded: [...excluded] } : {}) };
+  await fetch(`/api/watches/${encodeURIComponent(set.id)}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref }),
+  });
+  refresh(true);
+}
+
+// Header of an active-branches project: name, ref picker, window, status of its branches.
+// Returns the header and, when open, the list of hidden branches.
+function renderBranchHead(set, members, hidden) {
+  const base = { id: set.id, project: set.project, ref: set.ref, group: set.group };
+  const excluded = set.ref.excluded ?? [];
+  const listKey = `branches:${set.id}`;
+  const listOpen = excluded.length > 0 && openHiddenLists.has(listKey);
+  const toggleList = () => {
+    if (listOpen) openHiddenLists.delete(listKey);
+    else openHiddenLists.add(listKey);
+    render(lastEntries);
+  };
+  const head = el('div', { class: 'subgroup-head branches-head' },
+    el('span', { class: 'subgroup-name', title: set.project }, set.group ? set.project.split('/').pop() : set.project),
+    el('button', {
+      type: 'button', class: 'ref-picker', title: 'Choose a branch or tag',
+      onclick: (ev) => openRefPicker(base, ev.currentTarget),
+    }, 'all active branches ▾'),
+    el('span', { class: 'muted' }, [
+      `last ${daysLabel(set.ref.days)}`,
+      `${members.length} ${members.length === 1 ? 'branch' : 'branches'}`,
+      hidden ? `${hidden} shown in another lane` : null,
+    ].filter(Boolean).join(' · ')),
+    memberStatus(members),
+    set.error ? el('span', { class: 'lane-error' }, set.error) : null,
+    el('span', { class: 'actions' },
+      excluded.length ? el('button', { type: 'button', onclick: toggleList }, `${excluded.length} hidden ${listOpen ? '▴' : '▾'}`) : null,
+      foldButton(set.id, 'branches'),
+      el('button', {
+        type: 'button',
+        title: set.group ? 'Hide this project; the group header lists it under hidden' : 'Remove this project',
+        onclick: () => removeWatch(base),
+      }, set.group ? 'hide' : 'remove')));
+  const parts = [head];
+  if (listOpen) {
+    parts.push(el('div', { class: 'hidden-list' },
+      ...excluded.map((branch) => el('div', { class: 'hidden-item' },
+        el('span', {}, branch),
+        el('button', { type: 'button', onclick: () => setBranchHidden(set, branch, false) }, 'show')))));
+  }
+  if (!members.length && !set.error) {
+    parts.push(el('div', { class: 'muted branch-empty' }, `No branch had a pipeline in the last ${daysLabel(set.ref.days)}`));
+  }
+  return parts;
+}
+
 // Subheader of a subgroup inside a watched group. "collapse" folds every lane of the subgroup.
 // A folded group or subgroup shows only its header; the lanes under it are not drawn.
 // The fold state is a view setting and lives in localStorage, like folded lanes.
@@ -330,14 +392,20 @@ function renderLane(entry, alsoShown = []) {
     ].filter(Boolean).join(' · ')
     : '';
 
+  // A branch lane of an active-branches project sits under the project header, so it shows the branch only.
+  const nameEl = watch.parent
+    ? el('span', { class: `name ${statusClass(status)}`, title: `${watch.project} / ${watch.ref.name}` }, `${icon(status)} ${watch.ref.name}`)
+    : [
+      // Inside a group the headers already show the path, so a member lane shows only the project name.
+      el('span', { class: `name ${statusClass(status)}`, title: watch.project },
+        `${icon(status)} ${watch.group ? watch.project.split('/').pop() : watch.project} /`),
+      el('button', {
+        type: 'button', class: `ref-picker ${statusClass(status)}`, title: 'Choose a branch or tag',
+        onclick: (ev) => openRefPicker(watch, ev.currentTarget),
+      }, `${refLabel(watch)} ▾`),
+    ];
   const head = el('div', { class: 'lane-head' },
-    // Inside a group the headers already show the path, so a member lane shows only the project name.
-    el('span', { class: `name ${statusClass(status)}`, title: watch.project },
-      `${icon(status)} ${watch.group ? watch.project.split('/').pop() : watch.project} /`),
-    el('button', {
-      type: 'button', class: `ref-picker ${statusClass(status)}`, title: 'Choose a branch or tag',
-      onclick: (ev) => openRefPicker(watch, ev.currentTarget),
-    }, `${refLabel(watch)} ▾`),
+    nameEl,
     el('span', { class: 'muted' }, sumText),
     viaTriggerToken ? el('span', { class: 'badge' }, 'started by trigger token') : null,
     stale ? el('span', { class: 'badge' }, 'old data') : null,
@@ -347,11 +415,13 @@ function renderLane(entry, alsoShown = []) {
         type: 'button',
         onclick: () => { setCollapsed(watch.id, !collapsed); render(lastEntries); },
       }, collapsed ? 'expand' : 'collapse') : null,
-      el('button', {
-        type: 'button',
-        title: watch.group ? 'Hide this project; the group header lists it under hidden' : 'Remove this lane',
-        onclick: () => removeWatch(watch),
-      }, watch.group ? 'hide' : 'remove')));
+      watch.parent
+        ? el('button', { type: 'button', title: 'Hide this branch; the project header lists it under hidden', onclick: () => setBranchHidden(watch.parent, watch.ref.name, true) }, 'hide')
+        : el('button', {
+          type: 'button',
+          title: watch.group ? 'Hide this project; the group header lists it under hidden' : 'Remove this lane',
+          onclick: () => removeWatch(watch),
+        }, watch.group ? 'hide' : 'remove')));
 
   let body;
   if (error) body = el('div', { class: 'lane-error' }, error);
@@ -372,9 +442,41 @@ const laneName = (watch) => `${watch.project.split('/').pop()} / ${refLabel(watc
 // Text in the search box. While it is not empty, only matching lanes are drawn and folds are ignored.
 let searchQuery = '';
 
-function render(allEntries, groups = lastGroups) {
+let lastBranchSets = [];
+
+// An active-branches project with no lane (no active branch, or an error) still needs its header,
+// so it enters the lists as a placeholder entry without a lane of its own.
+function placeholdersFor(branchSets, entries) {
+  return branchSets
+    .filter((b) => !entries.some((e) => e.watch.parent?.id === b.id))
+    .map((b) => ({ placeholder: true, watch: { id: `${b.id} `, project: b.project, ref: b.ref, group: b.group, parent: b } }));
+}
+
+// Turns a list of entries into items: a lane, or a block of branch lanes under one project header.
+// A block takes the place of its first member.
+function blockify(list) {
+  const items = [];
+  const blocks = new Map();
+  for (const e of list) {
+    const parentId = e.watch.parent?.id;
+    if (!parentId) {
+      items.push({ entry: e });
+      continue;
+    }
+    if (!blocks.has(parentId)) {
+      const block = { set: e.watch.parent, members: [] };
+      blocks.set(parentId, block);
+      items.push(block);
+    }
+    if (!e.placeholder) blocks.get(parentId).members.push(e);
+  }
+  return items;
+}
+
+function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
   lastEntries = allEntries;
   lastGroups = groups;
+  lastBranchSets = branchSets;
   const entries = searchQuery ? allEntries.filter((e) => matchesSearch(e, searchQuery)) : allEntries;
   const searchCount = $('search-count');
   searchCount.hidden = !searchQuery;
@@ -387,42 +489,67 @@ function render(allEntries, groups = lastGroups) {
     if (keptId) covered.set(keptId, [...(covered.get(keptId) ?? []), laneName(e.watch)]);
   }
   const hiddenInGroup = (groupId) => entries.filter((e) => e.watch.group?.id === groupId && duplicates.has(e.watch.id)).length;
+  const withPlaceholders = searchQuery ? entries : [...entries, ...placeholdersFor(branchSets, entries)];
 
   const mode = sortMode();
-  // Top level: standalone lanes and groups, in watches.json order or sorted by the chosen mode.
+  const itemKey = (i) => {
+    if (i.entry) return entrySortKey(i.entry);
+    if (i.set) return groupSortKey(i.set.project.split('/').pop(), i.members);
+    return groupSortKey(groups.find((g) => g.id === i.groupId)?.path ?? '', i.members);
+  };
+  const sortItems = (list) => (mode === 'added' ? list : list.sort((a, b) => compareSortKeys(mode, itemKey(a), itemKey(b))));
+
+  // Draws lanes and active-branches blocks into `into`.
+  const drawItems = (items, into) => {
+    for (const item of items) {
+      if (item.entry) {
+        if (!duplicates.has(item.entry.watch.id)) into.push(renderLane(item.entry, covered.get(item.entry.watch.id)));
+        continue;
+      }
+      const members = mode === 'added' ? item.members : sortItems(item.members.map((entry) => ({ entry }))).map((i) => i.entry);
+      const box = [...renderBranchHead(item.set, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
+      if (!folded(item.set.id, 'branches')) {
+        for (const m of members) if (!duplicates.has(m.watch.id)) box.push(renderLane(m, covered.get(m.watch.id)));
+      }
+      into.push(el('div', { class: 'branch-block' }, ...box));
+    }
+  };
+
+  // Top level: standalone lanes, active-branches blocks and groups, in watches.json order or sorted.
   const items = [];
-  for (const e of entries) {
+  const topLevel = withPlaceholders.filter((e) => !e.watch.group);
+  for (const item of blockify(topLevel)) items.push(item);
+  for (const e of withPlaceholders) {
     const groupId = e.watch.group?.id;
-    if (!groupId) items.push({ entry: e });
-    else if (!items.some((i) => i.groupId === groupId)) {
-      items.push({ groupId, members: entries.filter((x) => x.watch.group?.id === groupId) });
+    if (groupId && !items.some((i) => i.groupId === groupId)) {
+      items.push({ groupId, members: withPlaceholders.filter((x) => x.watch.group?.id === groupId) });
     }
   }
   if (!searchQuery) for (const g of groups) if (!items.some((i) => i.groupId === g.id)) items.push({ groupId: g.id, members: [] });
-  if (mode !== 'added') {
-    const key = (i) => (i.entry ? entrySortKey(i.entry) : groupSortKey(groups.find((g) => g.id === i.groupId)?.path ?? '', i.members));
-    items.sort((a, b) => compareSortKeys(mode, key(a), key(b)));
-  }
+  // Keep watches.json order between lanes and groups: items were collected lanes first, so restore it.
+  const firstIndex = (i) => withPlaceholders.indexOf(i.entry ?? i.members[0] ?? withPlaceholders.find((e) => e.watch.parent?.id === i.set?.id));
+  if (mode === 'added') items.sort((a, b) => (firstIndex(a) < 0 ? 1e9 : firstIndex(a)) - (firstIndex(b) < 0 ? 1e9 : firstIndex(b)));
+  else sortItems(items);
 
   const out = [];
   for (const item of items) {
-    if (item.entry) {
-      if (!duplicates.has(item.entry.watch.id)) out.push(renderLane(item.entry, covered.get(item.entry.watch.id)));
+    if (!item.groupId) {
+      drawItems([item], out);
       continue;
     }
-    const { groupId, members: groupMembers } = item;
+    const { groupId } = item;
+    const groupMembers = item.members;
+    const realMembers = groupMembers.filter((m) => !m.placeholder);
     const group = groups.find((g) => g.id === groupId) ?? groupMembers[0]?.watch.group;
     if (!group) continue;
-    out.push(...renderGroupHead(group, hiddenInGroup(groupId), groupMembers));
+    out.push(...renderGroupHead(group, hiddenInGroup(groupId), realMembers));
     if (folded(groupId) || !groupMembers.length) continue;
     // The group as a tree: its own projects first, then each subgroup in a box indented one level.
     // A folded subgroup keeps its header and hides everything under it.
     const drawNode = (node, into) => {
-      for (const m of node.entries) {
-        if (!duplicates.has(m.watch.id)) into.push(renderLane(m, covered.get(m.watch.id)));
-      }
+      drawItems(blockify(node.entries), into);
       for (const child of node.children) {
-        const members = treeEntries(child);
+        const members = treeEntries(child).filter((m) => !m.placeholder);
         const box = [renderSubgroupHead(group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
         if (!folded(groupId, child.path)) drawNode(child, box);
         into.push(el('div', { class: 'subgroup' }, ...box));
@@ -499,7 +626,7 @@ async function load(fresh) {
       $('lanes').replaceChildren();
     } else {
       banner.hidden = true;
-      render(body.entries, body.groups ?? []);
+      render(body.entries, body.groups ?? [], body.branchSets ?? []);
       showRateLimit(body.rateLimitedUntil);
     }
     stamp();
@@ -523,7 +650,7 @@ document.addEventListener('click', (ev) => {
 });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeRefPicker(); });
 
-const sameRef = (a, b) => a.type === b.type && (a.name ?? null) === (b.name ?? null);
+const sameRef = (a, b) => a.type === b.type && (a.name ?? null) === (b.name ?? null) && (a.days ?? null) === (b.days ?? null);
 
 async function chooseRef(watch, ref) {
   closeRefPicker();
@@ -534,6 +661,11 @@ async function chooseRef(watch, ref) {
     if (!res.ok) throw new Error((await res.json()).error);
   } catch {
     $('offline').hidden = false;
+    return;
+  }
+  // Switching to or from "all active branches" changes the set of lanes, so all lanes reload.
+  if (ref.type === 'active-branches' || watch.ref.type === 'active-branches') {
+    refresh(true);
     return;
   }
   render(lastEntries.map((e) => (e.watch.id === watch.id
@@ -578,6 +710,8 @@ function openRefPicker(watch, anchor) {
       }
       list.replaceChildren(
         item('latest tag', { type: 'latest-tag' }),
+        item('all active branches · 1 day', { type: 'active-branches', days: 1 }),
+        item('all active branches · 3 days', { type: 'active-branches', days: 3 }),
         ...group('Branches', data.branches, 'branch'),
         ...group('Tags', data.tags, 'tag'),
       );
