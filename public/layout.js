@@ -168,7 +168,8 @@ export function entrySortKey(entry) {
     time: root?.createdAt ? Date.parse(root.createdAt) : 0,
     rank: entry.error ? 0 : statusRank(root?.status),
     // Branch lanes of one project differ only by branch, so they sort by the branch name.
-    name: (entry.watch.parent ? entry.watch.ref.name : entry.watch.project.split('/').pop()).toLowerCase(),
+    // The header of an active-branches project without lanes has no branch: it sorts by the project.
+    name: (entry.watch.parent && entry.watch.ref.name ? entry.watch.ref.name : entry.watch.project.split('/').pop()).toLowerCase(),
   };
 }
 

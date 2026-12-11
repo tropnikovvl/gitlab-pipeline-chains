@@ -136,6 +136,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - Sort modes: as added, newest first, problems first, name. Sorting works on each level of the tree.
 - Search matches the project, ref, group and every pipeline in the chain. All words must match. Folds are ignored while searching.
 - Auto refresh does not run while the tab is hidden. When the tab is shown again and the last refresh is older than one interval, a refresh starts at once.
+- "no connection to the server" means only that the request failed. An error while drawing the data shows its message in the banner and goes to the browser console.
 - Refresh buttons are disabled while their request runs. The spinner and the faded graph appear only after 200 ms.
 - Durations come from `startedAt`/`finishedAt`. Running ones count up every second on the page.
 

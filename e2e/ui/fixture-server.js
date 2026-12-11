@@ -81,7 +81,11 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
     if (!LATEST[project]) throw new GitlabNotFoundError();
     return LATEST[project][ref.name] ?? null;
   };
-  const branches = (project) => (LATEST[project] ? Object.keys(LATEST[project]).filter((r) => !r.startsWith('v')) : null);
+  // top/refs/orders has no branch with a recent pipeline, so its active-branches header has no lanes.
+  const branches = (project) => {
+    if (project === 'top/refs/orders') return [];
+    return LATEST[project] ? Object.keys(LATEST[project]).filter((r) => !r.startsWith('v')) : null;
+  };
   const gql = fakeGraphqlClient(pipelines(), { latest, branches });
   const pause = () => new Promise((r) => setTimeout(r, control.delayMs));
   let requests = 0;

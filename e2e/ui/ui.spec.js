@@ -319,3 +319,39 @@ test('each subgroup is a framed block with its header and lanes, nested in its p
   ]);
   assert.ok(view.every((v) => v.border >= 1), 'every subgroup has a frame');
 });
+
+test('an active-branches project without branches draws in every sort mode', { skip }, async () => {
+  const other = await startFixtureServer({ watches: [{ id: 'grp', group: 'top', overrides: { 'top/refs/orders': { type: 'active-branches', days: 3 } } }] });
+  try {
+    for (const mode of ['added', 'newest', 'problems', 'name']) {
+      await page.goto(other.url);
+      await page.eval((m) => localStorage.setItem('sortMode', m), mode);
+      await page.reload();
+      await page.waitFor(() => document.getElementById('updated').textContent !== 'loading…');
+      const view = await page.eval(() => ({
+        offline: !document.getElementById('offline').hidden,
+        heads: [...document.querySelectorAll('.branches-head')].map((h) => h.textContent.includes('orders')),
+      }));
+      assert.deepEqual(view, { offline: false, heads: [true] }, mode);
+    }
+  } finally {
+    await other.close();
+  }
+});
+
+test('an error while drawing the page shows its message, not "no connection"', { skip }, async () => {
+  await page.eval(() => {
+    const real = window.fetch;
+    window.fetch = async (url, ...rest) => (String(url).startsWith('/api/chains')
+      ? new Response(JSON.stringify({ entries: [{ watch: null }], groups: [], branchSets: [] }))
+      : real(url, ...rest));
+    document.getElementById('refresh-all').click();
+  });
+  await page.waitFor(() => !document.getElementById('auth-banner').hidden);
+  const view = await page.eval(() => ({
+    offline: !document.getElementById('offline').hidden,
+    banner: document.getElementById('auth-banner').textContent,
+  }));
+  assert.equal(view.offline, false);
+  assert.match(view.banner, /^The page failed to draw the data: /);
+});

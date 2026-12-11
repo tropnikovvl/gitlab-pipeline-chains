@@ -223,3 +223,10 @@ test('branch lanes of an active-branches project sort by branch name', async () 
   const key = entrySortKey({ watch: { project: 'g/app', ref: { type: 'branch', name: 'Develop' }, parent: { id: 'w' } }, chain: null, error: null });
   assert.equal(key.name, 'develop');
 });
+
+test('entrySortKey of an active-branches project without lanes uses the project name', async () => {
+  const { entrySortKey } = await import('../public/layout.js');
+  const ref = { type: 'active-branches', days: 7 };
+  const placeholder = { placeholder: true, watch: { id: 'w1 ', project: 'g/sub/App', ref, parent: { id: 'w1', project: 'g/sub/App', ref } } };
+  assert.equal(entrySortKey(placeholder).name, 'app');
+});

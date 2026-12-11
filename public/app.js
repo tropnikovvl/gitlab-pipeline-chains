@@ -628,17 +628,24 @@ const stamp = (stats) => {
 
 // Rebuilds one chain on the server, past its cache, and redraws only that lane.
 async function refreshLane(watchId) {
+  let res;
+  let body;
   try {
-    const res = await showBusy(watchId, () => fetch(`/api/chains/${encodeURIComponent(watchId)}/refresh`, { method: 'POST' }));
+    res = await showBusy(watchId, () => fetch(`/api/chains/${encodeURIComponent(watchId)}/refresh`, { method: 'POST' }));
     if (res.status === 401 || res.status === 404) return refresh();
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error);
-    $('offline').hidden = true;
+    body = await res.json();
+  } catch {
+    $('offline').hidden = false;
+    return;
+  }
+  $('offline').hidden = true;
+  try {
+    if (!res.ok) throw new Error(body.error ?? `Server error ${res.status}`);
     render(lastEntries.map((e) => (e.watch.id === watchId ? body.entry : e)));
     showRateLimit(body.rateLimitedUntil);
     stamp(body.stats);
-  } catch {
-    $('offline').hidden = false;
+  } catch (e) {
+    showPageError(e);
   }
 }
 
@@ -659,11 +666,18 @@ let lastRefreshAt = 0;
 
 async function load(fresh) {
   lastRefreshAt = Date.now();
+  let res;
+  let body;
   try {
-    const res = await showBusy(null, () => fetch(fresh ? '/api/chains?fresh=1' : '/api/chains'));
-    const body = await res.json();
-    $('offline').hidden = true;
-    const banner = $('auth-banner');
+    res = await showBusy(null, () => fetch(fresh ? '/api/chains?fresh=1' : '/api/chains'));
+    body = await res.json();
+  } catch {
+    $('offline').hidden = false;
+    return;
+  }
+  $('offline').hidden = true;
+  const banner = $('auth-banner');
+  try {
     if (res.status === 401) {
       banner.textContent = body.error;
       banner.hidden = false;
@@ -678,9 +692,17 @@ async function load(fresh) {
       showRateLimit(body.rateLimitedUntil);
     }
     stamp(body.stats);
-  } catch {
-    $('offline').hidden = false;
+  } catch (e) {
+    showPageError(e);
   }
+}
+
+// A bug in the page is not a lost connection: it shows its message and goes to the console.
+function showPageError(e) {
+  console.error(e);
+  const banner = $('auth-banner');
+  banner.textContent = `The page failed to draw the data: ${e?.message ?? e}`;
+  banner.hidden = false;
 }
 
 // ---------- branch and tag picker ----------
