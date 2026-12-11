@@ -3,7 +3,7 @@
 // Uses `glab api`, so the glab login is the only credential. No local git commands.
 //
 //   node e2e/gitlab/setup.mjs setup <suite>   create the subgroup, projects, CI files, branches, tags, trigger tokens
-//   node e2e/gitlab/setup.mjs run <suite>     start the pipelines listed in the suite's "runs"
+//   node e2e/gitlab/setup.mjs run <suite> [project]   start the pipelines in the suite's "runs", or only those of one project
 //
 // A suite is a folder next to this script: <suite>/suite.json and <suite>/projects/<project>/...
 // Both commands are safe to repeat. Setup starts no pipelines: its commits carry "[skip ci]".
@@ -154,21 +154,27 @@ function setup(suite) {
   console.log(`setup done: https://gitlab.com/${suite.group}`);
 }
 
-async function run(suite) {
-  for (const [i, r] of suite.runs.entries()) {
+async function run(suite, only) {
+  const runs = only ? suite.runs.filter((r) => r.project === only) : suite.runs;
+  for (const [i, r] of runs.entries()) {
     if (i > 0) await sleep(RUN_GAP_MS);
     const project = api('GET', `projects/${enc(`${suite.group}/${r.project}`)}`);
     const p = api('POST', `projects/${project.id}/pipeline`, { ref: r.ref });
-    console.log(`${project.path_with_namespace} ${r.ref}: ${p.web_url}`);
+    // "cancel": true stops the pipeline right after the start, for a canceled status.
+    if (r.cancel) {
+      await sleep(RUN_GAP_MS);
+      api('POST', `projects/${project.id}/pipelines/${p.id}/cancel`);
+    }
+    console.log(`${project.path_with_namespace} ${r.ref}: ${p.web_url}${r.cancel ? ' (canceled)' : ''}`);
   }
 }
 
-const [command, suiteName] = process.argv.slice(2);
+const [command, suiteName, onlyProject] = process.argv.slice(2);
 try {
   if (command === 'setup') setup(loadSuite(suiteName));
-  else if (command === 'run') await run(loadSuite(suiteName));
+  else if (command === 'run') await run(loadSuite(suiteName), onlyProject);
   else {
-    console.error('usage: node e2e/gitlab/setup.mjs setup|run <suite>');
+    console.error('usage: node e2e/gitlab/setup.mjs setup <suite> | run <suite> [project]');
     process.exitCode = 2;
   }
 } catch (e) {

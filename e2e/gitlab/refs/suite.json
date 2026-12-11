@@ -1,16 +1,75 @@
 {
   "description": "Branches and tags across repositories: same branch in two repos, a custom branch calling main, a tag calling a branch, main calling a custom branch, a trigger to a missing branch, a diamond.",
   "subgroup": "pipeline-chains-refs",
-  "projects": ["notifications", "infra", "release", "payments", "orders", "gateway"],
+  "projects": [
+    "notifications",
+    "infra",
+    "release",
+    "payments",
+    "orders",
+    "gateway",
+    "service"
+  ],
   "branches": {
-    "gateway": ["feature/checkout"],
-    "orders": ["feature/checkout"],
-    "infra": ["release/1.x"]
+    "gateway": [
+      "feature/checkout"
+    ],
+    "orders": [
+      "feature/checkout"
+    ],
+    "infra": [
+      "release/1.x"
+    ],
+    "service": [
+      "feature/ok",
+      "feature/broken",
+      "feature/slow",
+      "feature/manual",
+      "hotfix/cancel"
+    ]
   },
-  "tags": { "gateway": ["v1.2.0"] },
+  "tags": {
+    "gateway": [
+      "v1.2.0"
+    ]
+  },
   "runs": [
-    { "project": "gateway", "ref": "main" },
-    { "project": "gateway", "ref": "feature/checkout" },
-    { "project": "gateway", "ref": "v1.2.0" }
+    {
+      "project": "gateway",
+      "ref": "main"
+    },
+    {
+      "project": "gateway",
+      "ref": "feature/checkout"
+    },
+    {
+      "project": "gateway",
+      "ref": "v1.2.0"
+    },
+    {
+      "project": "service",
+      "ref": "main"
+    },
+    {
+      "project": "service",
+      "ref": "feature/ok"
+    },
+    {
+      "project": "service",
+      "ref": "feature/broken"
+    },
+    {
+      "project": "service",
+      "ref": "feature/manual"
+    },
+    {
+      "project": "service",
+      "ref": "feature/slow"
+    },
+    {
+      "project": "service",
+      "ref": "hotfix/cancel",
+      "cancel": true
+    }
   ]
 }

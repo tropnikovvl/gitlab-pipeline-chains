@@ -1,0 +1,36 @@
+# One project, many branches, each with a different pipeline result.
+#   main            success
+#   feature/ok      success
+#   feature/broken  failed: the test job exits 1
+#   feature/slow    running for about 3 minutes after the run
+#   feature/manual  blocked on a manual job
+#   hotfix/cancel   canceled: the setup script cancels it right after the start
+stages: [build, test, release]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build $CI_COMMIT_BRANCH"]
+
+test:
+  extends: .base
+  stage: test
+  script:
+    - echo "test $CI_COMMIT_BRANCH"
+    - if [ "$CI_COMMIT_BRANCH" = "feature/broken" ]; then echo "tests fail on purpose"; exit 1; fi
+    - if [ "$CI_COMMIT_BRANCH" = "feature/slow" ]; then sleep 180; fi
+    - if [ "$CI_COMMIT_BRANCH" = "hotfix/cancel" ]; then sleep 120; fi
+
+release:
+  extends: .base
+  stage: release
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "feature/manual"'
+      when: manual
+      allow_failure: false
+    - when: on_success
+  script: [echo "release $CI_COMMIT_BRANCH"]
