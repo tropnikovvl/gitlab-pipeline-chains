@@ -14,13 +14,6 @@
     <span id="offline" class="offline" hidden>no connection to the server</span>
     <span id="rate-limit" class="offline" hidden></span>
     <span class="spacer"></span>
-    <label class="muted" for="sort">sort</label>
-    <select id="sort" title="Order of lanes, groups and subgroups">
-      <option value="added">as added</option>
-      <option value="newest">newest first</option>
-      <option value="problems">problems first</option>
-      <option value="name">name</option>
-    </select>
     <label class="muted" for="interval">auto refresh</label>
     <select id="interval" title="Auto refresh interval">
       <option value="0">off</option>
@@ -28,6 +21,13 @@
       <option value="30">30 s</option>
       <option value="60">1 min</option>
       <option value="300">5 min</option>
+    </select>
+    <label class="muted" for="sort">sort</label>
+    <select id="sort" title="Order of lanes, groups and subgroups">
+      <option value="added">as added</option>
+      <option value="newest">newest first</option>
+      <option value="problems">problems first</option>
+      <option value="name">name</option>
     </select>
     <button id="refresh-all" type="button" title="Refresh all chains now"><span class="spin-icon">↻</span> refresh</button>
     <button id="add-open" type="button">+ add</button>
