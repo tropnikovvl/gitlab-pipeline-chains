@@ -7,8 +7,9 @@ test('defaults', () => {
   assert.deepEqual(rest,
     { token: 't', gitlabUrl: 'https://gitlab.com', port: 3000, watchesPath: 'watches.json', cacheSec: 20 });
   assert.deepEqual(clone.branchFrom, ['CI_COMMIT_TAG', 'RELEASE_REVISION']);
-  // Anchored: post-deploy-check or deploy-docs must not give the clone time.
-  assert.equal(clone.jobPattern.source, '^deploy$');
+  // Any job name with the word deploy, in any case.
+  for (const name of ['deploy', 'Deploy-prod', 'k8s:deploy', 'pre-deploy']) assert.ok(clone.jobPattern.test(name), name);
+  assert.ok(!clone.jobPattern.test('build'));
 });
 
 test('strips trailing slash and reads PORT', () => {
@@ -40,5 +41,5 @@ test('clone settings: off by default, read from env', () => {
 test('an empty CLONE_JOB turns the job match off, an unset one keeps deploy', () => {
   assert.equal(loadConfig({ GITLAB_TOKEN: 't', CLONE_JOB: '' }).clone.jobPattern, null);
   assert.equal(loadConfig({ GITLAB_TOKEN: 't', CLONE_JOB: '  ' }).clone.jobPattern, null);
-  assert.equal(loadConfig({ GITLAB_TOKEN: 't' }).clone.jobPattern.source, '^deploy$');
+  assert.equal(loadConfig({ GITLAB_TOKEN: 't' }).clone.jobPattern.source, 'deploy');
 });

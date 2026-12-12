@@ -8,10 +8,11 @@ export function loadConfig(env) {
   const variable = (env.CLONE_URL_VARIABLE ?? '').trim() || null;
   const branchFrom = (env.CLONE_BRANCH_FROM || 'CI_COMMIT_TAG,RELEASE_REVISION')
     .split(',').map((s) => s.trim()).filter(Boolean);
-  // CLONE_JOB unset: the job named deploy. It is anchored, so post-deploy-check, which starts later,
-  // does not give the clone time. Set but empty: no job match, the pipeline start is the clone time.
+  // CLONE_JOB unset: any job with the word deploy in its name (deploy-prod, k8s:deploy). A later job
+  // such as post-deploy-check then gives the clone time. Set but empty: no job match, the pipeline
+  // start is the clone time.
   let jobPattern = null;
-  const job = env.CLONE_JOB === undefined ? '^deploy$' : env.CLONE_JOB.trim();
+  const job = env.CLONE_JOB === undefined ? 'deploy' : env.CLONE_JOB.trim();
   if (job) {
     try {
       jobPattern = new RegExp(job, 'i');
