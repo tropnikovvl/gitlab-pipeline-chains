@@ -1254,3 +1254,9 @@ test('log: a thrown undefined still gives a 500 and a log line', async (t) => {
   assert.equal(res.status, 500);
   assert.equal(L.count(/ ERROR http error method=POST path=\/api\/watches status=500 err=undefined\n/), 1, L.lines.join(''));
 });
+
+test('GET /api/chains gives the GitLab URL for project links', async (t) => {
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
+  t.after(s.close);
+  assert.equal((await getChains(s)).gitlabUrl, 'https://gitlab.com');
+});

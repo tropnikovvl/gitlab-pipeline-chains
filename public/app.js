@@ -320,7 +320,7 @@ function renderBranchHead(set, members, hidden) {
     render(lastEntries);
   };
   const head = el('div', { class: 'subgroup-head branches-head' },
-    el('span', { class: 'subgroup-name', title: set.project }, set.group ? set.project.split('/').pop() : set.project),
+    el('span', { class: 'subgroup-name', title: set.project }, projectLink(set.project, set.group ? set.project.split('/').pop() : set.project)),
     el('button', {
       type: 'button', class: 'ref-picker', title: 'Choose a branch or tag',
       onclick: (ev) => openRefPicker(base, ev.currentTarget),
@@ -443,6 +443,14 @@ function renderGroupHead(group, hidden, members = []) {
   return [head, list];
 }
 
+// The GitLab URL from the last /api/chains answer: project names link to their project pages.
+let gitlabUrl = null;
+
+// A project name that opens the project in GitLab. Before the first answer it is plain text.
+const projectLink = (project, text) => (gitlabUrl
+  ? el('a', { class: 'repo-link', href: `${gitlabUrl}/${project}`, target: '_blank', rel: 'noopener', title: project }, text)
+  : text);
+
 function renderLane(entry, alsoShown = []) {
   const { watch, chain, error, viaTriggerToken, stale } = entry;
   const collapsed = isCollapsed(watch.id);
@@ -465,7 +473,7 @@ function renderLane(entry, alsoShown = []) {
     : [
       // Inside a group the headers already show the path, so a member lane shows only the project name.
       el('span', { class: `name ${statusClass(status)}`, title: watch.project },
-        `${icon(status)} ${watch.group ? watch.project.split('/').pop() : watch.project} /`),
+        `${icon(status)} `, projectLink(watch.project, watch.group ? watch.project.split('/').pop() : watch.project), ' /'),
       el('button', {
         type: 'button', class: `ref-picker ${statusClass(status)}`, title: 'Choose a branch or tag',
         onclick: (ev) => openRefPicker(watch, ev.currentTarget),
@@ -748,6 +756,7 @@ async function load(fresh) {
       $('lanes').replaceChildren();
     } else {
       banner.hidden = true;
+      gitlabUrl = body.gitlabUrl ?? null;
       render(body.entries, body.groups ?? [], body.branchSets ?? []);
       showRateLimit(body.rateLimitedUntil);
     }

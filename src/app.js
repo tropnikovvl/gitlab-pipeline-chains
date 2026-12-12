@@ -506,7 +506,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       requests, ms: ms.total, lookupMs: ms.lookup, chainsMs: ms.chains, depsMs: ms.deps,
       remaining: remaining ?? undefined, resetAt: resetAt ? new Date(resetAt).toISOString() : undefined,
     });
-    return { ...result, stats: { gitlabRequests: requests, ms } };
+    // gitlabUrl: the page links project names to their GitLab pages.
+    return { ...result, gitlabUrl, stats: { gitlabRequests: requests, ms } };
   }
 
   async function buildAll(force, timing, budgets, meta = {}) {

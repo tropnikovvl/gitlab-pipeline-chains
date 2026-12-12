@@ -38,6 +38,9 @@ input, select {
 .lane { border-bottom: 1px dashed var(--border); padding: 10px 0; }
 .lane-head { display: flex; gap: 10px; align-items: center; font-size: 13px; margin-bottom: 8px; }
 .lane-head .name { font-weight: 700; font-size: 14px; }
+/* Project names open the project in GitLab and keep the color of their header. */
+.repo-link { color: inherit; text-decoration: none; }
+.repo-link:hover { text-decoration: underline; }
 .lane-head .actions { margin-left: auto; display: flex; gap: 6px; }
 .lane-head .actions button { font-size: 12px; line-height: 18px; padding: 3px 10px; }
 .badge { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: #fff8c5; border: 1px solid #d4a72c; }

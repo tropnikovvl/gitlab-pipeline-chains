@@ -89,7 +89,7 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `DELETE /api/watches/:id` | Removes a watch. For a group member or subgroup path it adds to `excluded`. |
 | `POST /api/watches/:id/show` | Removes a path from a group's `excluded` |
 | `GET /api/watches/:id/refs?search=` | Branches and tags of a lane's project for the picker |
-| `GET /api/chains[?fresh=1]` | `{ entries, groups, branchSets, rateLimitedUntil, stats }`. `fresh=1` skips the cache and the reuse of finished chains, and re-reads group lists and latest tag names. |
+| `GET /api/chains[?fresh=1]` | `{ entries, groups, branchSets, rateLimitedUntil, gitlabUrl, stats }`. `gitlabUrl` is `GITLAB_URL`, for project links. `fresh=1` skips the cache and the reuse of finished chains, and re-reads group lists and latest tag names. |
 | `POST /api/chains/:id/refresh` | Rebuilds one lane now and patches the cached list. Returns `{ entry, rateLimitedUntil, stats }`. |
 
 A pipeline node in a chain can carry clone children: pipeline nodes with `viaClone: true`, `useIndex` (the index of their dep in `uses`) and `cloned` (that dep without `pipeline`), first in `children`. It can carry `uses: [{ project, branch, refType, sha, exact, pushedAt, nearPushAt, committedAt, commitUrl, pipeline: { iid, status, webUrl } | null, changedAfter, checkError, problem }]`: the repository that its clone job cloned. `refType` is `branch` or `tag`. `exact` is true when the commit comes from a push event (`pushedAt`), false when it was picked by commit date (`committedAt`) or when another push event of the ref came within `NEAR_PUSH_MS` (10 s) after the clone start (`nearPushAt`): GitLab writes the event a few seconds after the push. `checkError` is the error of a failed head or commit pipeline check with no earlier answer. `problem` is null or one of `branch unknown`, `branch not found`, `not cloned yet`, `variable pending`, `commit pending`, `<VAR> has several environment scopes and none is *`, `<VAR> is not a link to <host>`, `no access to <project>`, or a GitLab error text.
@@ -144,7 +144,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 ## Page behavior
 
-- Lanes: one per watch, or per group member, or per active branch. A lane header has the name, the ref picker ▾, a summary, collapse and hide or remove. Graph nodes have a ↻ that refreshes the whole chain of the lane.
+- Lanes: one per watch, or per group member, or per active branch. A lane header has the name, the ref picker ▾, a summary, collapse and hide or remove. The project name in a lane header and in an active-branches header is a link to the project in GitLab (`<gitlabUrl>/<project>`, new tab). Graph nodes have a ↻ that refreshes the whole chain of the lane.
 - Each group is one framed block (`.group-block`): a gray header, then its tree in `.group-body`. Standalone lanes stay outside the blocks. Each subgroup is a framed block inside its parent too (`.subgroup` with `.subgroup-head` and `.subgroup-body`).
 - Groups are drawn as an indented tree of subgroups. Groups, subgroups and active-branches projects fold, and show a status summary.
 - "collapse lanes" in the header turns the graphs of all drawn lanes into one-line rows. Groups stay open. "lanes ▴" / "lanes ▾" in a group, subgroup or active-branches header does the same for the lanes under it. "collapse" in those headers hides the lanes completely.
