@@ -13,6 +13,7 @@ import { buildChain, createPipelineSource, chainRefs, normalizePipeline, setClon
 import { createPipelineCache } from './pipeline-cache.js';
 import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
 import { createBranchResolver, expandActiveBranches } from './branches.js';
+import { silentLogger } from './log.js';
 
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -56,6 +57,8 @@ const RESERVE = 20;
 // Reads that a lane refresh may make for its deploy nodes: variable scopes (a project and a few
 // parent groups), and pipeline variables and push events.
 const LANE_VARIABLE_READS = 10;
+// A pause extended by less than this writes no new log line.
+const PAUSE_LOG_STEP_MS = 1000;
 // True when no pipeline or trigger of the chain can still change on its own.
 function isFinished(node) {
   if (ACTIVE_STATUSES.has(node.status)) return false;
@@ -86,7 +89,7 @@ async function countRequests(fn) {
   return [result, scope.requests];
 }
 
-export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now, expose }) {
+export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now, expose, log = silentLogger }) {
   const { watchesPath, gitlabUrl } = config;
   const client = countingClient(rawClient);
   const groupResolver = createGroupResolver({ client, ttlMs: groupTtlMs, now });
@@ -192,6 +195,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     if (added.length) {
       await writeWatches(watchesPath, list);
       invalidate();
+      for (const w of added) log.info('watches changed', { action: 'add', id: w.id, added: added.length, skipped: skipped.length });
     }
     sendJson(res, added.length ? 201 : 200, { added, skipped });
   }
@@ -237,6 +241,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     await writeWatches(watchesPath, list);
     lastGood.delete(id);
     invalidate();
+    log.info('watches changed', { action: 'ref', id });
     sendJson(res, 200, member ? { ...watch, id, project: member.project, ref } : watch);
   }
 
@@ -249,6 +254,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     watch.excluded = watch.excluded.filter((p) => p !== member.project);
     await writeWatches(watchesPath, list);
     invalidate();
+    log.info('watches changed', { action: 'show', id });
     sendJson(res, 204);
   }
 
@@ -259,6 +265,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       watch.excluded = [...new Set([...(watch.excluded ?? []), member.project])];
       await writeWatches(watchesPath, list);
       invalidate();
+      log.info('watches changed', { action: 'remove', id });
       return sendJson(res, 204);
     }
     const list = await readWatches(watchesPath);
@@ -266,6 +273,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     if (rest.length === list.length) throw new HttpError(404, 'Watch not found');
     await writeWatches(watchesPath, rest);
     invalidate();
+    log.info('watches changed', { action: 'remove', id });
     sendJson(res, 204);
   }
 
@@ -282,9 +290,50 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
 
   const invalidate = () => { cached = null; };
 
+  // Log state: lines come when a state changes, not on every refresh.
+  // laneErrors: lane id -> the error text last written for it.
+  const laneErrors = new Map();
+  let paused = false;
+  let saving = false;
+  let authFailed = false;
+
+  // Starts or extends the pause after a 429. A shorter Retry-After inside a pause changes nothing.
+  // 429s that land a few ms apart extend the end by those ms: only a start or an extension of
+  // PAUSE_LOG_STEP_MS or more gets a line.
+  function pauseUntil(untilMs, retryAfterSec) {
+    if (untilMs <= blockedUntil) return;
+    const running = now() < blockedUntil;
+    const step = untilMs - blockedUntil;
+    blockedUntil = untilMs;
+    paused = true;
+    if (!running || step >= PAUSE_LOG_STEP_MS) log.warn('rate limit pause', { until: new Date(untilMs).toISOString(), retryAfterSec });
+  }
+
+  // One synchronous loop, so two requests that end together cannot write the same text twice.
+  function logLaneErrors(entries) {
+    for (const e of entries) {
+      const id = e.watch.id;
+      const error = e.error ?? e.staleError;
+      if (error) {
+        if (laneErrors.get(id) === error) continue;
+        laneErrors.set(id, error);
+        log.warn('lane error', { lane: id, project: e.watch.project, err: error, stale: e.stale });
+      } else if (laneErrors.has(id)) {
+        laneErrors.delete(id);
+        log.info('lane ok', { lane: id, project: e.watch.project });
+      }
+    }
+  }
+
   function fromLastGood({ start: _, ...watch }, error) {
     const prev = lastGood.get(watch.id);
-    if (prev) return { ...prev, watch, stale: true };
+    if (prev) {
+      const entry = { ...prev, watch, stale: true };
+      // The cause of old data goes to the log only: non-enumerable, so the page JSON does not
+      // get it. A rate limit pause has its own log line.
+      if (error && error !== RATE_LIMIT_MESSAGE) Object.defineProperty(entry, 'staleError', { value: error });
+      return entry;
+    }
     return { watch, chain: null, error, viaTriggerToken: false, stale: false };
   }
 
@@ -338,7 +387,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     } catch (e) {
       if (e instanceof GitlabAuthError) throw e;
       if (e instanceof GitlabError && e.status === 429) {
-        blockedUntil = Math.max(blockedUntil, now() + (e.retryAfterSec ?? 60) * 1000);
+        pauseUntil(now() + (e.retryAfterSec ?? 60) * 1000, e.retryAfterSec ?? 60);
         return fromLastGood(watch, RATE_LIMIT_MESSAGE);
       }
       // A failed GitLab call (timeout, 5xx) can fail a whole batch of lanes: they keep their last chain.
@@ -379,7 +428,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     const roots = entries.filter((e) => e.chain && !e.stale).map((e) => e.chain);
     const pause = (e) => {
       if (e instanceof GitlabAuthError) throw e;
-      if (e instanceof GitlabError && e.status === 429) blockedUntil = Math.max(blockedUntil, now() + (e.retryAfterSec ?? 60) * 1000);
+      if (e instanceof GitlabError && e.status === 429) pauseUntil(now() + (e.retryAfterSec ?? 60) * 1000, e.retryAfterSec ?? 60);
     };
     try {
       await cloneDeps.attach(roots, { force, offline, budget: budgets.reads, variableBudget: budgets.variables });
@@ -444,25 +493,46 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     const t = performance.now();
     // Each full refresh may read a limited number of CI/CD variables, pipelines and push events.
     const budgets = newBudgets(CLONE_READS_PER_REFRESH);
-    const [result, requests] = await countRequests(() => buildAll(force, timing, budgets));
+    const meta = {};
+    const [result, requests] = await countRequests(() => buildAll(force, timing, budgets, meta));
     timing.total = performance.now() - t;
     const ms = Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, Math.round(v)]));
+    // Only a current refresh that reached GitLab shows that the token works again.
+    if (requests > 0 && meta.gen === generation) authFailed = false;
+    const { remaining, resetAt } = client.stats();
+    log.info('refresh', {
+      gen: meta.gen, fresh: force, lanes: result.entries.length,
+      errors: result.entries.filter((e) => e.error).length, stale: result.entries.filter((e) => e.stale).length,
+      requests, ms: ms.total, lookupMs: ms.lookup, chainsMs: ms.chains, depsMs: ms.deps,
+      remaining: remaining ?? undefined, resetAt: resetAt ? new Date(resetAt).toISOString() : undefined,
+    });
     return { ...result, stats: { gitlabRequests: requests, ms } };
   }
 
-  async function buildAll(force, timing, budgets) {
+  async function buildAll(force, timing, budgets, meta = {}) {
     generation += 1;
     const gen = generation;
+    meta.gen = gen;
+    if (paused && now() >= blockedUntil) {
+      paused = false;
+      log.info('rate limit pause over');
+    }
     const { lanes: list, groups, branchSets } = await readLanes({ timing });
     for (const g of [...groups, ...branchSets]) {
-      if (g.retryAfterSec) blockedUntil = Math.max(blockedUntil, now() + g.retryAfterSec * 1000);
+      if (g.retryAfterSec) pauseUntil(now() + g.retryAfterSec * 1000, g.retryAfterSec);
     }
     let entries;
     if (now() < blockedUntil) {
       entries = list.map((w) => fromLastGood(w, RATE_LIMIT_MESSAGE));
     } else {
-      const saving = savingRequests();
-      const waits = (w) => saving && checks.get(w.id)?.finished && lastGood.has(w.id);
+      const nowSaving = savingRequests();
+      if (nowSaving !== saving) {
+        saving = nowSaving;
+        const { remaining, resetAt } = client.stats();
+        if (saving) log.warn('saving requests', { remaining, resetAt: resetAt ? new Date(resetAt).toISOString() : undefined });
+        else log.info('saving requests over', { remaining: remaining ?? undefined });
+      }
+      const waits = (w) => nowSaving && checks.get(w.id)?.finished && lastGood.has(w.id);
       const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force, gen, budgets }, timing);
       const byId = new Map(built.map((e) => [e.watch.id, e]));
       entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
@@ -471,10 +541,14 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       for (const [key, at] of cloneChecks) if (now() - at > FINISHED_RECHECK_MS) cloneChecks.delete(key);
       // Lanes that are gone (removed, hidden, a branch without recent pipelines) drop their state.
       // An older refresh has an older lane list, so only the newest one prunes.
-      if (gen !== generation) return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+      if (gen !== generation) {
+        return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+      }
       const ids = new Set(list.map((w) => w.id));
-      for (const map of [lastGood, checks]) for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
+      for (const map of [lastGood, checks, laneErrors]) for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
     }
+    // An older refresh that ends after a newer one has older lane state: it writes no lane lines.
+    if (gen === generation) logLaneErrors(entries);
     return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
   }
 
@@ -497,6 +571,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
 
   // Rebuilds one watch now, past the cache, and puts the result into the cached list.
   async function refreshOne(res, id) {
+    const t = performance.now();
     const [entry, requests] = await countRequests(async () => {
       const watch = await findLane(id);
       // An active-branches header is not a lane: its branch lanes refresh one by one.
@@ -505,6 +580,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       // The ↻ of a lane reads the variable of its own deploy nodes even after a full refresh spent the budget.
       return (await buildEntries([watch], newSource(true), { force: true, budgets: newBudgets(LANE_VARIABLE_READS) }))[0];
     });
+    logLaneErrors([entry]);
+    log.info('lane refresh', { lane: id, requests, ms: Math.round(performance.now() - t), error: entry.error ?? undefined });
     const rateLimitedUntil = now() < blockedUntil ? blockedUntil : null;
     if (cached) {
       const promise = cached.promise.then((r) => ({
@@ -541,6 +618,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
 
   return async (req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+    const t = performance.now();
     try {
       // Only local names: another site that points its domain at 127.0.0.1 (DNS rebinding) gets 403.
       if (!LOCAL_HOSTS.has(hostName(req.headers.host))) throw new HttpError(403, 'Forbidden host');
@@ -560,10 +638,22 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       if (req.method === 'GET') return await serveStatic(res, pathname);
       throw new HttpError(404, 'Not found');
     } catch (e) {
-      if (e instanceof GitlabAuthError) return sendJson(res, 401, { error: AUTH_MESSAGE });
+      if (e instanceof GitlabAuthError) {
+        if (!authFailed) log.error('gitlab rejected the token');
+        authFailed = true;
+        return sendJson(res, 401, { error: AUTH_MESSAGE });
+      }
       if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message });
-      if (e instanceof GitlabError) return sendJson(res, 502, { error: e.message });
-      return sendJson(res, 500, { error: e.message });
+      if (e instanceof GitlabError) {
+        log.warn('http error', { method: req.method, path: pathname, status: 502, err: e });
+        return sendJson(res, 502, { error: e.message });
+      }
+      // A thrown value is not always an Error (throw undefined).
+      const message = String(e?.message ?? e);
+      log.error('http error', { method: req.method, path: pathname, status: 500, err: message, stack: e?.stack });
+      return sendJson(res, 500, { error: message });
+    } finally {
+      log.debug('http', { method: req.method, path: pathname, status: res.statusCode, ms: Math.round(performance.now() - t) });
     }
   };
 }

@@ -4,6 +4,7 @@ import {
   createGitlabClient, projectId,
   GitlabAuthError, GitlabNotFoundError, GitlabError, GitlabComplexityError,
 } from '../src/gitlab-client.js';
+import { createLogger } from '../src/log.js';
 
 function fakeFetch(responses) {
   const calls = [];
@@ -145,4 +146,31 @@ test('graphqlPartial throws GitlabComplexityError on a complexity error, GitlabE
   await assert.rejects(make(complex).graphqlPartial('q', {}), GitlabComplexityError);
   const broken = fakeFetch([{ body: { errors: [{ message: 'syntax error' }] } }]);
   await assert.rejects(make(broken).graphqlPartial('q', {}), (e) => e instanceof GitlabError && /syntax error/.test(e.message));
+});
+
+test('debug line for each call, no token in it', async () => {
+  const lines = [];
+  const log = createLogger({ level: 'debug', write: (l) => lines.push(l) });
+  const f = fakeFetch([{ body: [], headers: { 'ratelimit-remaining': '42' } }]);
+  const c = createGitlabClient({ baseUrl: 'https://gitlab.com', token: 'secret-t', fetch: f, log });
+  await c.rest('/projects/a%2Fb/pipelines', { ref: 'main' });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], / DEBUG gitlab method=GET path="\/api\/v4\/projects\/a%2Fb\/pipelines\?ref=main" status=200 ms=\d+ remaining=42\n$/);
+  assert.doesNotMatch(lines[0], /secret-t/);
+});
+
+test('debug line for an error status too', async () => {
+  const lines = [];
+  const log = createLogger({ level: 'debug', write: (l) => lines.push(l) });
+  const c = createGitlabClient({ baseUrl: 'https://gitlab.com', token: 't', fetch: fakeFetch([{ status: 401 }]), log });
+  await assert.rejects(c.rest('/user'), GitlabAuthError);
+  assert.match(lines[0], / DEBUG gitlab method=GET path=\/api\/v4\/user status=401 ms=\d+\n$/);
+});
+
+test('debug line for a network failure', async () => {
+  const lines = [];
+  const log = createLogger({ level: 'debug', write: (l) => lines.push(l) });
+  const c = createGitlabClient({ baseUrl: 'https://gitlab.com', token: 't', fetch: fakeFetch([new Error('ECONNRESET')]), log });
+  await assert.rejects(c.graphql('{ x }'));
+  assert.match(lines[0], / DEBUG gitlab failed method=POST path=\/api\/graphql ms=\d+ err=ECONNRESET\n$/);
 });

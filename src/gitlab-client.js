@@ -1,3 +1,5 @@
+import { silentLogger } from './log.js';
+
 export class GitlabError extends Error {
   constructor(message = 'GitLab error', status = 0) {
     super(message);
@@ -32,7 +34,7 @@ export const projectId = (path) => encodeURIComponent(path);
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-export function createGitlabClient({ baseUrl, token, fetch = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+export function createGitlabClient({ baseUrl, token, fetch = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, log = silentLogger }) {
   // Every call counts, also a failed one: GitLab counts it against the rate limit too.
   let requests = 0;
   let remaining = null;
@@ -47,13 +49,20 @@ export function createGitlabClient({ baseUrl, token, fetch = globalThis.fetch, t
 
   async function request(url, init) {
     requests += 1;
+    // The URL carries no token: it goes in a header.
+    const method = init?.method ?? 'GET';
+    const path = url.startsWith(baseUrl) ? url.slice(baseUrl.length) : url;
+    const t = performance.now();
     let res;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     } catch (e) {
+      log.debug('gitlab failed', { method, path, ms: Math.round(performance.now() - t), err: e });
       throw new GitlabError(`GitLab is unreachable: ${e.message}`, 0);
     }
     readRateLimit(res.headers);
+    const left = res.headers.get('ratelimit-remaining');
+    log.debug('gitlab', { method, path, status: res.status, ms: Math.round(performance.now() - t), remaining: left || undefined });
     if (res.status === 401) throw new GitlabAuthError();
     if (res.status === 404) throw new GitlabNotFoundError(`Not found in GitLab (404): ${url}`);
     if (!res.ok) {
