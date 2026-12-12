@@ -1,0 +1,12 @@
+# Pipeline result: running for about 8 minutes after the run. A job of 10 minutes was canceled by GitLab at 605 s (measured 2026-12-12).
+stages: [build]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  timeout: 10m
+  script: [sleep 480]

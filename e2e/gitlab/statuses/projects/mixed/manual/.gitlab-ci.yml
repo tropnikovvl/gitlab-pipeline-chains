@@ -1,0 +1,13 @@
+# Pipeline result: manual. The only job waits for a click.
+stages: [build]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  when: manual
+  allow_failure: false
+  script: [echo "manual build"]

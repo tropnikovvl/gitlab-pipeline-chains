@@ -44,6 +44,20 @@ A deploy job clones another repository with `git clone`, so GitLab does not link
 
 `run` first starts the `configs` pipelines, so the cloned commit has a pipeline status. Watch `deployer` with "latest tag" and "all active branches" to see all five cases.
 
+### statuses: `tropnikovvl-group/pipeline-chains-statuses`
+
+Three subgroups for the status summary in group and subgroup headers. Each project has one job on `main`, and its name is the pipeline result. Each subgroup also has `empty`, a project without a CI file and without pipelines.
+
+| Subgroup | Projects | Header summary |
+|---|---|---|
+| `all-passed` | `success`, `empty` | `✓ all passed (1)` |
+| `mixed` | `success`, `failed`, `running` (8 minutes), `canceled`, `manual`, `skipped`, `empty` | `1 passed`, `1 failed`, `1 running`, `1 canceled`, `1 skipped` |
+| `quiet` | `success`, `manual`, `skipped`, `empty` | `1 passed`, `1 skipped` |
+
+The `pipeline-chains-statuses` header shows `3 passed`, `1 failed`, `1 running`, `1 canceled`, `2 skipped`. The `running` count stays for about 8 minutes after `run`. After that, the `running` project shows `success`.
+
+A project name in `suite.json` can hold subgroups, like `mixed/failed`. Setup creates the missing subgroups. A project without a folder under `projects/` gets no CI file. Setup turns Auto DevOps off in new projects, so such a project has no pipelines.
+
 ## Use
 
 You need `glab` logged in to gitlab.com with access to `tropnikovvl-group`. The GitLab account must pass identity verification, or GitLab refuses to run CI jobs.
@@ -54,6 +68,6 @@ node e2e/gitlab/setup.mjs run refs     # start the pipelines of the suite
 node e2e/gitlab/setup.mjs run refs service   # start only the pipelines of one project
 ```
 
-Use `chains` or `refs` as the suite name. Both commands are safe to repeat. Setup starts no pipelines, because its commits carry `[skip ci]`. Set `E2E_PARENT_GROUP` to use another parent group.
+Use `chains`, `refs`, `clones` or `statuses` as the suite name. Both commands are safe to repeat. Setup starts no pipelines, because its commits carry `[skip ci]`. Set `E2E_PARENT_GROUP` to use another parent group.
 
 Setup commits the CI files to `main` and to every branch in `suite.json`. Tags point at the `main` commit from the moment the tag was created, so a later CI change does not reach an existing tag. Before the commit to GitLab, the script replaces `__GROUP__` and `__GROUP_ENC__` with the subgroup path.

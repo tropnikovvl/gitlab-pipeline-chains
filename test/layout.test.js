@@ -272,3 +272,86 @@ test('a clone child is drawn from its uses row with a clone edge, triggers keep 
   // The cloned pipeline does not count in the lane summary: its failure is not the deploy's.
   assert.deepEqual([summarizeChain(root).pipelines, summarizeChain(root).failed], [3, 1]);
 });
+
+test('countMemberStatus: a member without pipelines does not hide "all passed"', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const ok = { chain: p('g/a', 1, 'success', []), error: null };
+  const empty = { chain: null, error: null, empty: true };
+  assert.deepEqual(countMemberStatus([ok, empty]), { failed: 0, running: 0, canceled: 0, skipped: 0, success: 1, allPassed: true });
+});
+
+test('countMemberStatus: errors count as failed, running and pending as running', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const members = [
+    { chain: null, error: 'boom' },
+    { chain: p('g/a', 1, 'running', []), error: null },
+    { chain: p('g/b', 2, 'pending', []), error: null },
+    { chain: p('g/c', 3, 'success', []), error: null },
+  ];
+  assert.deepEqual(countMemberStatus(members), { failed: 1, running: 2, canceled: 0, skipped: 0, success: 1, allPassed: false });
+});
+
+test('countMemberStatus: only members without pipelines give no "all passed"', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  assert.deepEqual(countMemberStatus([{ chain: null, error: null, empty: true }]), { failed: 0, running: 0, canceled: 0, skipped: 0, success: 0, allPassed: false });
+});
+
+test('countMemberStatus: canceled and skipped lanes have their own counts, manual lanes do not count', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const members = ['canceled', 'manual', 'manual', 'skipped', 'success']
+    .map((status, i) => ({ chain: p(`g/${i}`, i, status, []), error: null }));
+  assert.deepEqual(countMemberStatus(members), { failed: 0, running: 0, canceled: 1, skipped: 1, success: 1, allPassed: false });
+});
+
+test('countMemberStatus: every active status counts as running', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const members = ['created', 'waiting_for_resource', 'preparing', 'scheduled', 'canceling']
+    .map((status, i) => ({ chain: p(`g/${i}`, i, status, []), error: null }));
+  assert.deepEqual(countMemberStatus(members), { failed: 0, running: 5, canceled: 0, skipped: 0, success: 0, allPassed: false });
+});
+
+test('countMemberStatus: a manual lane does not hide "all passed"', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const members = ['success', 'manual', 'success'].map((status, i) => ({ chain: p(`g/${i}`, i, status, []), error: null }));
+  assert.deepEqual(countMemberStatus(members), { failed: 0, running: 0, canceled: 0, skipped: 0, success: 2, allPassed: true });
+});
+
+test('memberStatusParts: passed first, then failed, running, canceled, skipped; zero counts are left out', async () => {
+  const { memberStatusParts } = await import('../public/layout.js');
+  const parts = memberStatusParts({ failed: 1, running: 2, canceled: 0, skipped: 3, success: 4, allPassed: false });
+  assert.deepEqual(parts, [
+    { status: 'success', text: '4 passed' },
+    { status: 'failed', text: '1 failed' },
+    { status: 'running', text: '2 running' },
+    { status: 'skipped', text: '3 skipped' },
+  ]);
+});
+
+test('memberStatusParts: "all passed (N)" when every counted lane passed, nothing without counts', async () => {
+  const { memberStatusParts } = await import('../public/layout.js');
+  const zero = { failed: 0, running: 0, canceled: 0, skipped: 0 };
+  assert.deepEqual(memberStatusParts({ ...zero, success: 2, allPassed: true }), [{ status: 'success', text: 'all passed (2)' }]);
+  assert.deepEqual(memberStatusParts({ ...zero, success: 0, allPassed: false }), []);
+});
+
+test('countMemberStatus: a lane whose chain has a failed pipeline counts as failed', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const childFailed = { chain: p('g/a', 1, 'success', [], [p('g/b', 2, 'failed', [])]), error: null };
+  const ok = { chain: p('g/c', 3, 'success', [], [p('g/d', 4, 'success', [])]), error: null };
+  assert.deepEqual(countMemberStatus([childFailed, ok]), { failed: 1, running: 0, canceled: 0, skipped: 0, success: 1, allPassed: false });
+});
+
+test('countMemberStatus: a failed pipeline of a cloned repository does not fail the lane', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const clone = { ...p('g/conf', 9, 'failed', []), viaClone: true };
+  const lane = { chain: p('g/app', 1, 'success', [], [clone]), error: null };
+  assert.deepEqual(countMemberStatus([lane]), { failed: 0, running: 0, canceled: 0, skipped: 0, success: 1, allPassed: true });
+});
+
+test('countMemberStatus: lanes shown in another lane do not count', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const lane = (id, status) => ({ watch: { id }, chain: p(`g/${id}`, 1, status, []), error: null });
+  const duplicates = new Map([['b', 'a']]);
+  assert.deepEqual(countMemberStatus([lane('a', 'failed'), lane('b', 'failed'), lane('c', 'success')], duplicates),
+    { failed: 1, running: 0, canceled: 0, skipped: 0, success: 1, allPassed: false });
+});

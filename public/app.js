@@ -1,5 +1,5 @@
 import {
-  layoutChain, summarizeChain, pipelineNumber, findDuplicates, buildGroupTree, treeEntries,
+  layoutChain, summarizeChain, countMemberStatus, memberStatusParts, pipelineNumber, findDuplicates, buildGroupTree, treeEntries,
   SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree, formatDuration, elapsed, matchesSearch,
 } from './layout.js';
 
@@ -316,7 +316,7 @@ async function setBranchHidden(set, branch, hide) {
 
 // Header of an active-branches project: name, ref picker, window, status of its branches.
 // Returns the header and, when open, the list of hidden branches.
-function renderBranchHead(set, members, hidden) {
+function renderBranchHead(set, members, hidden, duplicates) {
   const base = { id: set.id, project: set.project, ref: set.ref, group: set.group };
   const excluded = set.ref.excluded ?? [];
   const listKey = `branches:${set.id}`;
@@ -333,7 +333,7 @@ function renderBranchHead(set, members, hidden) {
       `${members.length} ${members.length === 1 ? 'branch' : 'branches'}`,
       hidden ? `${hidden} shown in another lane` : null,
     ].filter(Boolean).join(' · ')),
-    memberStatus(members),
+    memberStatus(members, duplicates),
     set.error ? el('span', { class: 'lane-error' }, set.error) : null,
     el('span', { class: 'actions' },
       excluded.length ? el('button', { type: 'button', onclick: toggleList }, `${excluded.length} hidden ${listOpen ? '▴' : '▾'}`) : null,
@@ -369,16 +369,10 @@ function toggleFold(groupId, sub) {
 }
 
 // Status of the members in one line, so a problem stays visible in a folded header.
-function memberStatus(members) {
-  const status = (e) => (e.error ? 'failed' : (e.chain ? firstPipeline(e.chain)?.status : null) ?? 'unknown');
-  const count = (pred) => members.filter((e) => pred(status(e))).length;
-  const failed = count((s) => s === 'failed');
-  const running = count((s) => s === 'running' || s === 'pending');
+function memberStatus(members, duplicates) {
   if (!members.length) return null;
-  const parts = [];
-  if (failed) parts.push(el('span', { class: 'st-failed' }, `${icon('failed')} ${failed} failed`));
-  if (running) parts.push(el('span', { class: 'st-running' }, `${icon('running')} ${running} running`));
-  if (!parts.length && count((s) => s === 'success') === members.length) parts.push(el('span', { class: 'st-success' }, `${icon('success')} all passed`));
+  const parts = memberStatusParts(countMemberStatus(members, duplicates))
+    .map(({ status, text }) => el('span', { class: statusClass(status) }, `${icon(status)} ${text}`));
   return parts.length ? el('span', { class: 'member-status' }, ...parts) : null;
 }
 
@@ -402,14 +396,14 @@ function foldButton(groupId, sub) {
   }, folded ? 'expand' : 'collapse');
 }
 
-function renderSubgroupHead(group, sub, members, hidden) {
+function renderSubgroupHead(group, sub, members, hidden, duplicates) {
   return el('div', { class: 'subgroup-head' },
     el('span', { class: 'subgroup-name', title: `${group.path}/${sub}` }, sub.split('/').pop()),
     el('span', { class: 'muted' }, [
       `${members.length} projects`,
       hidden ? `${hidden} shown in another lane` : null,
     ].filter(Boolean).join(' · ')),
-    memberStatus(members),
+    memberStatus(members, duplicates),
     el('span', { class: 'actions' },
       lanesButton(members),
       foldButton(group.id, sub),
@@ -417,7 +411,7 @@ function renderSubgroupHead(group, sub, members, hidden) {
 }
 
 // Returns the group header and, when it is open, the list of hidden projects and subgroups.
-function renderGroupHead(group, hidden, members = []) {
+function renderGroupHead(group, hidden, members = [], duplicates = new Map()) {
   const excluded = group.excluded ?? [];
   const listOpen = excluded.length > 0 && isListOpen(group.id);
   const toggleList = () => toggleHiddenList(group.id);
@@ -427,7 +421,7 @@ function renderGroupHead(group, hidden, members = []) {
       `${group.count} projects`,
       hidden ? `${hidden} with a chain shown in another lane` : null,
     ].filter(Boolean).join(' · ')),
-    memberStatus(members),
+    memberStatus(members, duplicates),
     group.error ? el('span', { class: 'lane-error' }, group.error) : null,
     el('span', { class: 'actions' },
       excluded.length ? el('button', { type: 'button', onclick: toggleList }, `${excluded.length} hidden ${listOpen ? '▴' : '▾'}`) : null,
@@ -584,7 +578,7 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
       // The default branch stays on top in every sort mode.
       const isDefault = (m) => m.watch.ref.name === item.set.defaultBranch;
       const members = [...sorted.filter(isDefault), ...sorted.filter((m) => !isDefault(m))];
-      const box = [...renderBranchHead(item.set, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
+      const box = [...renderBranchHead(item.set, members, members.filter((x) => duplicates.has(x.watch.id)).length, duplicates)];
       if (!folded(item.set.id, 'branches')) {
         for (const m of members) if (!duplicates.has(m.watch.id)) box.push(renderLane(m, covered.get(m.watch.id)));
       }
@@ -620,7 +614,7 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
     const group = groups.find((g) => g.id === groupId) ?? groupMembers[0]?.watch.group;
     if (!group) continue;
     // A group is one framed block: its header, then its tree of subgroups and lanes.
-    const block = [...renderGroupHead(group, hiddenInGroup(groupId), realMembers)];
+    const block = [...renderGroupHead(group, hiddenInGroup(groupId), realMembers, duplicates)];
     out.push(el('div', { class: `group-block${folded(groupId) ? ' folded' : ''}` }, ...block));
     if (folded(groupId) || !groupMembers.length) continue;
     // The group as a tree: its own projects first, then each subgroup in a box indented one level.
@@ -630,7 +624,7 @@ function render(allEntries, groups = lastGroups, branchSets = lastBranchSets) {
       for (const child of node.children) {
         const members = treeEntries(child).filter((m) => !m.placeholder);
         // A subgroup is a framed block too: its header, then its own lanes and subgroups.
-        const box = [renderSubgroupHead(group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length)];
+        const box = [renderSubgroupHead(group, child.path, members, members.filter((x) => duplicates.has(x.watch.id)).length, duplicates)];
         const subFolded = folded(groupId, child.path);
         if (!subFolded) {
           const body = [];

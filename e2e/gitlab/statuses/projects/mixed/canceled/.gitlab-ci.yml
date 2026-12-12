@@ -1,0 +1,11 @@
+# Pipeline result: canceled. The setup script cancels it right after the start.
+stages: [build]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [sleep 300]

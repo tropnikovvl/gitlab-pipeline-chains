@@ -1,0 +1,62 @@
+{
+  "description": "Pipeline statuses in subgroups, for the status summary in group and subgroup headers. Each subgroup has a project without pipelines (empty).",
+  "subgroup": "pipeline-chains-statuses",
+  "projects": [
+    "all-passed/success",
+    "all-passed/empty",
+    "mixed/success",
+    "mixed/failed",
+    "mixed/running",
+    "mixed/canceled",
+    "mixed/manual",
+    "mixed/skipped",
+    "mixed/empty",
+    "quiet/success",
+    "quiet/manual",
+    "quiet/skipped",
+    "quiet/empty"
+  ],
+  "runs": [
+    {
+      "project": "all-passed/success",
+      "ref": "main"
+    },
+    {
+      "project": "mixed/success",
+      "ref": "main"
+    },
+    {
+      "project": "mixed/failed",
+      "ref": "main"
+    },
+    {
+      "project": "mixed/running",
+      "ref": "main"
+    },
+    {
+      "project": "mixed/canceled",
+      "ref": "main",
+      "cancel": true
+    },
+    {
+      "project": "mixed/manual",
+      "ref": "main"
+    },
+    {
+      "project": "mixed/skipped",
+      "ref": "main"
+    },
+    {
+      "project": "quiet/success",
+      "ref": "main"
+    },
+    {
+      "project": "quiet/manual",
+      "ref": "main"
+    },
+    {
+      "project": "quiet/skipped",
+      "ref": "main"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+# Pipeline result: skipped. The only job runs on failure, and nothing fails.
+stages: [build]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  when: on_failure
+  script: [echo "never runs"]

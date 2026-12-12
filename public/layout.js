@@ -106,6 +106,48 @@ function rootPipeline(node) {
   return null;
 }
 
+// Status counts of the lanes under a group, subgroup or active-branches header.
+// A lane error counts as failed, and so does a lane with a failed pipeline anywhere in its chain
+// (pipelines of cloned repositories excluded). Otherwise the root pipeline gives the status.
+// Every active GitLab status counts as running. Lanes in `duplicates` (shown in another lane) are not drawn
+// and do not count.
+// A lane without a pipeline (a project with no pipeline history) and a lane that waits for a manual job
+// do not count: "all passed" means that every other lane passed, and at least one did.
+const RUNNING_STATUSES = new Set(['running', 'pending', 'created', 'waiting_for_resource', 'preparing', 'scheduled', 'canceling']);
+export function countMemberStatus(members, duplicates = new Map()) {
+  const laneStatus = (e) => {
+    if (e.error) return 'failed';
+    if (!e.chain) return null;
+    return summarizeChain(e.chain).failed ? 'failed' : rootPipeline(e.chain)?.status;
+  };
+  const statuses = members
+    .filter((e) => !duplicates.has(e.watch?.id))
+    .map(laneStatus)
+    .filter((s) => s && s !== 'manual');
+  const count = (pred) => statuses.filter(pred).length;
+  return {
+    failed: count((s) => s === 'failed'),
+    running: count((s) => RUNNING_STATUSES.has(s)),
+    canceled: count((s) => s === 'canceled'),
+    skipped: count((s) => s === 'skipped'),
+    success: count((s) => s === 'success'),
+    allPassed: statuses.length > 0 && statuses.every((s) => s === 'success'),
+  };
+}
+
+// Texts of the header status summary, in order: passed first, then failed, running, canceled, skipped.
+// A zero count is left out.
+export function memberStatusParts(counts) {
+  const parts = [];
+  if (counts.success) {
+    parts.push({ status: 'success', text: counts.allPassed ? `all passed (${counts.success})` : `${counts.success} passed` });
+  }
+  for (const status of ['failed', 'running', 'canceled', 'skipped']) {
+    if (counts[status]) parts.push({ status, text: `${counts[status]} ${status}` });
+  }
+  return parts;
+}
+
 // Lanes whose chains start at the same root pipeline show the same picture.
 // Returns Map(duplicate watch id -> kept watch id). The kept lane is the one that watches
 // the root pipeline's project, or else the first one.

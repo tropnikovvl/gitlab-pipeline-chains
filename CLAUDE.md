@@ -24,7 +24,7 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `npm test` | Runs the unit tests in `test/` |
 | `npm run test:ui` | Runs the UI tests in headless Chrome against a fake GitLab |
 | `npm run test:ui:live` | Runs the UI tests against the gitlab.com test suites. Needs `GITLAB_TOKEN`. With `E2E_RUN_PIPELINES=1` it also starts the `refs/service` pipelines and checks that the new one is shown after one refresh. |
-| `node e2e/gitlab/setup.mjs setup <suite>` | Creates or updates a GitLab test suite (`chains`, `refs` or `clones`) |
+| `node e2e/gitlab/setup.mjs setup <suite>` | Creates or updates a GitLab test suite (`chains`, `refs`, `clones` or `statuses`). A project name in `suite.json` can hold subgroups (`mixed/failed`); setup creates them. A project without a folder under `projects/` gets no CI file and never has a pipeline: setup logs it and turns Auto DevOps off in new projects. |
 | `node e2e/gitlab/setup.mjs run <suite> [project]` | Starts the pipelines of a suite, or only those of one project. A run entry can pass `variables`, and a `bump` entry waits for a pipeline of the run and then commits to a branch. |
 
 ## Configuration
@@ -54,12 +54,12 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `src/startup-check.js` | `checkAccess`: at start, makes sure that the token can read GitLab (`/personal_access_tokens/self`, `/user`) and that every watched project and group is visible (one GraphQL query per `ACCESS_BATCH` = 50 paths). Returns `{ fatal }`. |
 | `src/watches.js` | Reads `watches.json`, makes sure that every entry is valid, and writes the file atomically |
 | `src/app.js` | HTTP routes, the shared chain cache, the rate limit pause (`pauseUntil`), the write queue, the clone dependency stage (`attachDeps`) and the log lines of the app |
-| `public/layout.js` | Pure functions used by the page and the tests: layout, summary, duplicates, group tree, sorting, search, durations |
+| `public/layout.js` | Pure functions used by the page and the tests: layout, summary, header status counts and texts (`countMemberStatus`, `memberStatusParts`), duplicates, group tree, sorting, search, durations |
 | `public/app.js` | The page: rendering, refresh, picker, forms, folding, search and sort |
 | `public/index.html`, `public/style.css` | Markup and styles |
 | `test/` | Unit tests. `test/fixtures/pipelines.js` builds GraphQL-shaped pipelines and a fake client. |
 | `e2e/ui/` | UI tests: `browser.js` (a Chrome driver over the DevTools protocol), `fixture-server.js` (the real app with a fake GitLab; `top/app` deploys and clones `top/conf`, `top/refs/orders` deploys without a branch), `ui.spec.js`, `live.spec.js` |
-| `e2e/gitlab/` | Test suites on gitlab.com: `chains/`, `refs/` and `clones/` (a deploy job clones another repository), each with `suite.json` and CI templates |
+| `e2e/gitlab/` | Test suites on gitlab.com: `chains/`, `refs/`, `clones/` (a deploy job clones another repository) and `statuses/` (subgroups with every pipeline status and projects without pipelines, for the header status summary), each with `suite.json` and CI templates |
 
 ## Data model: watches.json
 
@@ -146,7 +146,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 - Lanes: one per watch, or per group member, or per active branch. A lane header has the name, the ref picker ▾, a summary, collapse and hide or remove. The project name in a lane header and in an active-branches header is a link to the project in GitLab (`<gitlabUrl>/<project>`, new tab). Graph nodes have a ↻ that refreshes the whole chain of the lane.
 - Each group is one framed block (`.group-block`): a gray header, then its tree in `.group-body`. Standalone lanes stay outside the blocks. Each subgroup is a framed block inside its parent too (`.subgroup` with `.subgroup-head` and `.subgroup-body`).
-- Groups are drawn as an indented tree of subgroups. Groups, subgroups and active-branches projects fold, and show a status summary.
+- Groups are drawn as an indented tree of subgroups. Groups, subgroups and active-branches projects fold, and show a status summary: `N passed`, `N failed`, `N running`, `N canceled`, `N skipped`. When every counted lane succeeded, it shows `all passed (N)`. A lane error counts as failed, and so does a lane with a failed pipeline anywhere in its chain (clone children excluded); otherwise its root pipeline gives the status, so the header can say failed while the lane name is green. Lanes shown in another lane do not count. A lane that waits for a manual job does not count. Every active status (`created`, `waiting_for_resource`, `preparing`, `pending`, `running`, `scheduled`, `canceling`) counts as running. A lane without a pipeline (a project with no pipeline history) does not count either.
 - "collapse lanes" in the header turns the graphs of all drawn lanes into one-line rows. Groups stay open. "lanes ▴" / "lanes ▾" in a group, subgroup or active-branches header does the same for the lanes under it. "collapse" in those headers hides the lanes completely.
 - Lanes whose chain starts at the same root pipeline are shown once. The kept lane is the one that watches the root project and lists the others ("also covers").
 - The ref picker shows "latest tag" only for a project with tags, and "all active branches" only for a project with a branch other than the default one. The first load without a search decides this. The mode that the lane uses now always stays in the list.

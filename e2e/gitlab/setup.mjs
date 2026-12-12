@@ -10,7 +10,7 @@
 // Both commands are safe to repeat. Setup starts no pipelines: its commits carry "[skip ci]".
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -65,18 +65,39 @@ function ensureGroup(suite) {
   });
 }
 
+// A project name may hold subgroups, like "mixed/failed". Missing subgroups are created.
+function ensureSubgroups(suite, group, dirs) {
+  let parent = group;
+  let path = suite.group;
+  for (const dir of dirs) {
+    path = `${path}/${dir}`;
+    const existing = tryGet(`groups/${enc(path)}`);
+    if (existing) parent = existing;
+    else {
+      console.log(`create group ${path}`);
+      parent = api('POST', 'groups', { name: dir, path: dir, parent_id: parent.id, visibility: 'private' });
+    }
+  }
+  return parent;
+}
+
 function ensureProject(suite, group, name) {
   const existing = tryGet(`projects/${enc(`${suite.group}/${name}`)}`);
   if (existing) return existing;
+  const dirs = name.split('/');
+  const path = dirs.pop();
+  const namespace = ensureSubgroups(suite, group, dirs);
   console.log(`create project ${suite.group}/${name}`);
   return api('POST', 'projects', {
-    name,
-    path: name,
-    namespace_id: group.id,
+    name: path,
+    path,
+    namespace_id: namespace.id,
     visibility: 'private',
     initialize_with_readme: true,
     default_branch: 'main',
     shared_runners_enabled: true,
+    // Auto DevOps would start pipelines in a project without a CI file.
+    auto_devops_enabled: false,
   });
 }
 
@@ -89,6 +110,11 @@ function listFiles(dir) {
 
 function renderTemplates(suite, name) {
   const root = join(suite.dir, 'projects', name);
+  // A project without a folder gets no CI file, so it never has a pipeline.
+  if (!existsSync(root)) {
+    console.log(`no CI files for ${suite.group}/${name}: the project gets no pipelines`);
+    return [];
+  }
   return listFiles(root).map((full) => ({
     path: relative(root, full),
     content: readFileSync(full, 'utf8')
