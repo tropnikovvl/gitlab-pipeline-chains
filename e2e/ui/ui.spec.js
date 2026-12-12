@@ -488,3 +488,67 @@ test('an active-branches header links its project name', { skip }, async () => {
     await other.close();
   }
 });
+
+test('a reload keeps the view: folded lanes and subgroups, sort, interval, open hidden list', { skip }, async () => {
+  // A hidden project, so the group header has a hidden list to open.
+  await page.eval(new Function(`
+    window.confirm = () => true;
+    [...${laneOf('web')}.querySelectorAll('button')].find((b) => b.textContent === 'hide').click();
+  `));
+  await page.waitFor(() => [...document.querySelectorAll('.group-head button')].some((b) => b.textContent.startsWith('1 hidden')));
+  await page.eval(new Function(`
+    [...${laneOf('solo/app')}.querySelectorAll('button')].find((b) => b.textContent === 'collapse').click();
+    const refs = [...document.querySelectorAll('.subgroup-head')].find((h) => h.querySelector('.subgroup-name').textContent === 'refs');
+    [...refs.querySelectorAll('button')].find((b) => b.textContent === 'collapse').click();
+    [...document.querySelectorAll('.group-head button')].find((b) => b.textContent.startsWith('1 hidden')).click();
+    const sort = document.getElementById('sort');
+    sort.value = 'name';
+    sort.dispatchEvent(new Event('change'));
+    const interval = document.getElementById('interval');
+    interval.value = '0';
+    interval.dispatchEvent(new Event('change'));
+  `));
+  // No search here: a search ignores folds, so gateway hidden means the refs subgroup is folded.
+  const view = () => page.eval(new Function(`return {
+    soloCollapsed: !!${laneOf('solo/app')}?.querySelector('.lane-line'),
+    gatewayShown: !!${laneOf('gateway')},
+    sort: document.getElementById('sort').value,
+    interval: document.getElementById('interval').value,
+    hiddenList: [...document.querySelectorAll('.hidden-item span')].map((s) => s.textContent),
+    names: [...document.querySelectorAll('.lane .name')].map((n) => n.textContent.trim()),
+  };`));
+  const before = await view();
+  assert.deepEqual(before, {
+    soloCollapsed: true, gatewayShown: false, sort: 'name', interval: '0',
+    hiddenList: ['e2e/inner/web'], names: ['✓ solo/app /', '✓ app /', '✗ backend /'],
+  });
+  await page.reload();
+  await settled();
+  assert.deepEqual(await view(), before);
+});
+
+test('a reload in the same tab keeps the search, a new tab starts without it', { skip }, async () => {
+  await page.eval(() => {
+    const search = document.getElementById('search');
+    search.value = 'app';
+    search.dispatchEvent(new Event('input'));
+  });
+  const view = () => page.eval(() => ({
+    search: document.getElementById('search').value,
+    names: [...document.querySelectorAll('.lane .name')].map((n) => n.textContent.trim()),
+  }));
+  const before = await view();
+  assert.deepEqual(before, { search: 'app', names: ['✓ app /', '✓ solo/app /'] });
+  await page.reload();
+  await settled();
+  assert.deepEqual(await view(), before);
+  // A new tab has its own sessionStorage: the page opens without a filter.
+  const other = await browser.newPage();
+  try {
+    await other.goto(server.url);
+    await other.waitFor(() => document.querySelector('.lane') && !document.getElementById('refresh-all').disabled);
+    assert.equal(await other.eval(() => document.getElementById('search').value), '');
+  } finally {
+    await other.ws.close();
+  }
+});

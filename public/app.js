@@ -290,8 +290,15 @@ async function showHidden(group, path) {
   refresh(true);
 }
 
-// Groups whose list of hidden projects and subgroups is open. A view state, kept only in memory.
-const openHiddenLists = new Set();
+// Open lists of hidden projects, subgroups and branches. A view setting kept in localStorage,
+// so a reload keeps the list open. key: a group id, or `branches:<id>` of an active-branches project.
+const hiddenListKey = (key) => `hiddenOpen:${key}`;
+const isListOpen = (key) => localStorage.getItem(hiddenListKey(key)) === '1';
+function toggleHiddenList(key) {
+  if (isListOpen(key)) localStorage.removeItem(hiddenListKey(key));
+  else localStorage.setItem(hiddenListKey(key), '1');
+  render(lastEntries);
+}
 
 const daysLabel = (n) => `${n} ${n === 1 ? 'day' : 'days'}`;
 
@@ -313,12 +320,8 @@ function renderBranchHead(set, members, hidden) {
   const base = { id: set.id, project: set.project, ref: set.ref, group: set.group };
   const excluded = set.ref.excluded ?? [];
   const listKey = `branches:${set.id}`;
-  const listOpen = excluded.length > 0 && openHiddenLists.has(listKey);
-  const toggleList = () => {
-    if (listOpen) openHiddenLists.delete(listKey);
-    else openHiddenLists.add(listKey);
-    render(lastEntries);
-  };
+  const listOpen = excluded.length > 0 && isListOpen(listKey);
+  const toggleList = () => toggleHiddenList(listKey);
   const head = el('div', { class: 'subgroup-head branches-head' },
     el('span', { class: 'subgroup-name', title: set.project }, projectLink(set.project, set.group ? set.project.split('/').pop() : set.project)),
     el('button', {
@@ -416,12 +419,8 @@ function renderSubgroupHead(group, sub, members, hidden) {
 // Returns the group header and, when it is open, the list of hidden projects and subgroups.
 function renderGroupHead(group, hidden, members = []) {
   const excluded = group.excluded ?? [];
-  const listOpen = excluded.length > 0 && openHiddenLists.has(group.id);
-  const toggleList = () => {
-    if (listOpen) openHiddenLists.delete(group.id);
-    else openHiddenLists.add(group.id);
-    render(lastEntries);
-  };
+  const listOpen = excluded.length > 0 && isListOpen(group.id);
+  const toggleList = () => toggleHiddenList(group.id);
   const head = el('div', { class: 'group-head' },
     el('span', { class: 'group-name' }, `group ${group.path}`),
     el('span', { class: 'muted' }, [
@@ -918,17 +917,23 @@ function setupForm() {
 
 let timer = null;
 
+// The search text is kept in sessionStorage: a reload in the same tab shows the same filtered
+// lanes, and a new tab or a later visit starts without a filter that hides lanes.
 function setupSearch() {
   const input = $('search');
-  input.addEventListener('input', () => {
-    searchQuery = input.value.trim();
+  const apply = (value) => {
+    searchQuery = value.trim();
+    if (value) sessionStorage.setItem('search', value);
+    else sessionStorage.removeItem('search');
     render(lastEntries);
-  });
+  };
+  input.value = sessionStorage.getItem('search') ?? '';
+  searchQuery = input.value.trim();
+  input.addEventListener('input', () => apply(input.value));
   input.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       input.value = '';
-      searchQuery = '';
-      render(lastEntries);
+      apply('');
     }
   });
 }

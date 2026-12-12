@@ -32,7 +32,7 @@ Every change to the code, the data model, the API, the tests or the commands mus
 - `.env`: `GITLAB_TOKEN` (required, scope `read_api`), `GITLAB_URL` (default `https://gitlab.com`), `PORT` (default 3000), `WATCHES_PATH` (default `watches.json`), `CACHE_SEC` (default 20, 0 turns the cache off): how long a refresh result is kept for all tabs. `LOG_LEVEL` (default `info`): `error`, `warn`, `info` or `debug`. Another value stops the start.
 - Clone dependencies in `.env`, all optional: `CLONE_URL_VARIABLE` (default empty, which turns the feature off), for example `ORIGIN_CLONE_URL`. `CLONE_BRANCH_FROM` (default `CI_COMMIT_TAG,RELEASE_REVISION`): the variables that give the cloned branch, first value wins. `CLONE_JOB` (default `deploy` when unset: any job name with the word deploy): a case-insensitive regex on the names of the jobs that clone. Set but empty, it matches no job: every pipeline of a project with the variable gets `uses`, and the clone time is the pipeline `startedAt`, which is earlier than the real clone.
 - `watches.json`: the list of watched entries. It is git-ignored. The server reads it on every request, so manual edits work without a restart.
-- The browser `localStorage` keeps only view settings: folded lanes, groups and subgroups (`collapsed:*`, `folded:*`), the refresh interval (`refreshSec`) and the sort mode (`sortMode`).
+- The browser `localStorage` keeps only view settings, so a page reload shows the same view: folded lanes, groups, subgroups and active-branches projects (`collapsed:*`, `folded:*`), open lists of hidden projects, subgroups and branches (`hiddenOpen:*`), the refresh interval (`refreshSec`) and the sort mode (`sortMode`). The search text is kept in `sessionStorage` (`search`): a reload in the same tab keeps it, a new tab starts without it.
 
 ## Files
 
@@ -152,7 +152,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - The ref picker shows "latest tag" only for a project with tags, and "all active branches" only for a project with a branch other than the default one. The first load without a search decides this. The mode that the lane uses now always stays in the list.
 - Active branches: a project header, then a lane per branch. The default branch is always first.
 - Sort modes: as added, newest first, problems first, name. Sorting works on each level of the tree.
-- Search matches the project, ref, group, every pipeline in the chain and the repositories and branches they clone. All words must match. Folds are ignored while searching.
+- Search survives a reload in the same tab (`sessionStorage`). Search matches the project, ref, group, every pipeline in the chain and the repositories and branches they clone. All words must match. Folds are ignored while searching.
 - Auto refresh does not run while the tab is hidden. When the tab is shown again and the last refresh is older than one interval, a refresh starts at once.
 - "no connection to the server" means only that the request failed. A server error shows the server message in the banner. An error while drawing the data shows its message in the banner and goes to the browser console.
 - Refresh buttons are disabled while their request runs. The spinner and the faded graph appear only after 200 ms.
