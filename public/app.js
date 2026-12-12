@@ -151,7 +151,7 @@ function renderPipelineNode(node, watchId) {
     // The commit SHA moved to the tooltip to make room for the duration.
     c
       ? el('span', { class: 'meta', title: `${cloneTitle(c)}\npipeline #${pipelineNumber(node)} ran on ${node.ref}` },
-        `${c.branch} @ ${c.sha.slice(0, 8)} · #${pipelineNumber(node)} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`)
+        `#${pipelineNumber(node)} · ${c.branch} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`)
       : el('span', { class: 'meta', title: `commit ${node.sha}` },
         `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
   const body = node.stages.flatMap((stage) => [

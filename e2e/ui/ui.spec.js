@@ -427,8 +427,9 @@ test('the clone node shows the cloned ref and commit, the deploy line only the r
   assert.match(view.icon, /st-success/);
   assert.equal(view.lineBadge, null);
   // The clone node shows what git clone took: the ref v2 and its commit, not main where its pipeline ran.
-  // The ref and the commit go first: a narrow node cuts the end of the line.
-  assert.match(view.meta, /^v2 @ c0ffee00 · #\d+ · /);
+  // Like every node: pipeline, ref, duration. The ref is the cloned one; the commit is in the tooltip.
+  assert.match(view.meta, /^#\d+ · v2 · /);
+  assert.doesNotMatch(view.meta, /c0ffee00/);
   assert.doesNotMatch(view.meta, /main/);
   assert.equal(view.badge, 'changed after deploy: the branch has newer commits');
   assert.equal(view.badgeText, '⚠');
