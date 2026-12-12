@@ -139,14 +139,21 @@ setInterval(() => {
 }, 1000);
 
 function renderPipelineNode(node, watchId) {
+  // A pipeline found through git clone shows what the clone took: the ref and the commit, which
+  // can differ from the ref its own pipeline ran on (main for the same commit, for example).
+  const c = node.cloned;
   const head = el('div', { class: 'node-head' },
     refreshButton(watchId, 'node-refresh', ''),
     // Nodes show the project name; the full path is in the tooltip.
     el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener', title: node.project },
       iconEl(node.status), ` ${node.project.split('/').pop()}`),
+    c ? changedBadge(c) : null,
     // The commit SHA moved to the tooltip to make room for the duration.
-    el('span', { class: 'meta', title: `commit ${node.sha}` },
-      `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
+    c
+      ? el('span', { class: 'meta', title: `${cloneTitle(c)}\npipeline #${pipelineNumber(node)} ran on ${node.ref}` },
+        `${c.branch} @ ${c.sha.slice(0, 8)} · #${pipelineNumber(node)} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`)
+      : el('span', { class: 'meta', title: `commit ${node.sha}` },
+        `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
   const body = node.stages.flatMap((stage) => [
     el('div', { class: 'stage' }, stage.name),
     ...stage.jobs.map((job) => el(job.webUrl ? 'a' : 'span', {
@@ -155,32 +162,42 @@ function renderPipelineNode(node, watchId) {
     }, el('span', { class: 'job-name' }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`),
     job.isTrigger ? null : durationEl(job, 'job-time'))),
   ]);
-  return [head, ...(node.uses ?? []).map(renderUses), ...body];
+  return [head, ...(node.uses ?? []).map((dep, i) => renderUses(dep, node.children.some((ch) => ch.viaClone && ch.useIndex === i))), ...body];
 }
 
 // A repository that the clone job of this pipeline cloned: `↳ conf · v2 @ c0ffee00`.
-function renderUses(dep) {
+// "changed after deploy": a short mark, a long badge leaves no room in a 200 px node.
+const changedBadge = (dep) => (dep.changedAfter
+  ? el('span', { class: 'badge', title: 'changed after deploy: the branch has newer commits' }, '⚠') : null);
+
+// The tooltip of a clone: what git clone took and how sure the page is about it.
+function cloneTitle(dep) {
+  const time = (iso) => new Date(iso).toLocaleString('en-GB');
+  return [`clones ${dep.project} ${dep.refType === 'tag' ? 'tag' : 'branch'} ${dep.branch}`, `commit ${dep.sha}`,
+    dep.pushedAt ? `pushed ${time(dep.pushedAt)}` : null,
+    dep.nearPushAt ? `a push at ${time(dep.nearPushAt)} came within 10 s of the clone start: the clone may have the newer commit` : null,
+    // Without a push event the commit is the last one by date: a rebase can make it wrong.
+    dep.exact || dep.nearPushAt ? null : `picked by commit date${dep.committedAt ? ` (${time(dep.committedAt)})` : ''}: no push event found`,
+    // A failed check must not read as "no pipeline" or as "the branch did not move".
+    dep.checkError ? `could not check the commit pipeline and the branch head: ${dep.checkError}` : null,
+    dep.changedAfter ? 'the branch has newer commits' : null].filter(Boolean).join('\n');
+}
+
+// withNode: the cloned pipeline is drawn as a node, which shows the ref, the commit and ⚠, so the
+// line keeps only the repo where the arrow starts. Without a node the line shows all of it.
+function renderUses(dep, withNode = false) {
   const repo = dep.project ? dep.project.split('/').pop() : null;
   if (dep.problem) {
     // The problem goes first: a narrow node cuts the end of the line.
     const title = [dep.problem, dep.project ? `clones ${dep.project}` : null, dep.branch ? `branch ${dep.branch}` : null].filter(Boolean).join('\n');
     return el('span', { class: 'uses problem', title }, `↳ ${[dep.problem, repo, dep.branch].filter(Boolean).join(' · ')}`);
   }
-  const time = (iso) => new Date(iso).toLocaleString('en-GB');
-  const title = [`clones ${dep.project} ${dep.refType === 'tag' ? 'tag' : 'branch'} ${dep.branch}`, `commit ${dep.sha}`,
-    dep.pushedAt ? `pushed ${time(dep.pushedAt)}` : null,
-    // Without a push event the commit is the last one by date: a rebase can make it wrong.
-    dep.nearPushAt ? `a push at ${time(dep.nearPushAt)} came within 10 s of the clone start: the clone may have the newer commit` : null,
-    dep.exact || dep.nearPushAt ? null : `picked by commit date${dep.committedAt ? ` (${time(dep.committedAt)})` : ''}: no push event found`,
-    // A failed check must not read as "no pipeline" or as "the branch did not move".
-    dep.checkError ? `could not check the commit pipeline and the branch head: ${dep.checkError}`
-      : (dep.pipeline ? `pipeline of the commit: ${dep.pipeline.status}` : 'the commit has no pipeline'),
-    dep.changedAfter ? 'the branch has newer commits' : null].filter(Boolean).join('\n');
+  const pipelineLine = dep.checkError ? null : (dep.pipeline ? `pipeline of the commit: ${dep.pipeline.status}` : 'the commit has no pipeline');
+  const title = [cloneTitle(dep), pipelineLine].filter(Boolean).join('\n');
   return el(dep.commitUrl ? 'a' : 'span', { class: 'uses', href: dep.commitUrl, target: '_blank', rel: 'noopener', title },
     dep.pipeline ? iconEl(dep.pipeline.status) : null,
-    el('span', { class: 'uses-text' }, `↳ ${repo} · ${dep.branch} @ ${dep.sha.slice(0, 8)}`),
-    // A short mark: a long badge leaves no room for the repo, branch and commit in a 200 px node.
-    dep.changedAfter ? el('span', { class: 'badge', title: 'changed after deploy: the branch has newer commits' }, '⚠') : null);
+    el('span', { class: 'uses-text' }, withNode ? `↳ ${repo}` : `↳ ${repo} · ${dep.branch} @ ${dep.sha.slice(0, 8)}`),
+    withNode ? null : changedBadge(dep));
 }
 
 const STUB_TEXT = {

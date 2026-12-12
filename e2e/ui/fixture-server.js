@@ -66,7 +66,8 @@ function pipelines() {
       jobs: [job('build', 'build', 'SUCCESS'), job('orders', 'deploy', 'SUCCESS', { bridge: true, downstream: link('top/refs/orders', 6) })],
     }), { started: 60, finished: 58 }),
     // The pipeline of the commit that top/app cloned: drawn as a clone child of top/app.
-    withTimes(pipeline({ project: 'top/conf', iid: 70, ref: 'v2', stages: ['validate'], jobs: [job('validate', 'validate', 'SUCCESS')] }), { started: 61, finished: 60 }),
+    // It ran on main for the same commit, so the node must show the cloned ref v2, not main.
+    withTimes(pipeline({ project: 'top/conf', iid: 70, ref: 'main', stages: ['validate'], jobs: [job('validate', 'validate', 'SUCCESS')] }), { started: 61, finished: 60 }),
     // A deploy on a branch without RELEASE_REVISION: the clone line says "branch unknown".
     withTimes(pipeline({
       project: 'top/refs/orders', iid: 6, source: 'pipeline', upstream: link('top/refs/gateway', 5), stages: ['deploy'],

@@ -408,21 +408,33 @@ test('the ref picker keeps the mode a lane uses now, even when the project has n
   }
 });
 
-test('a deploy node shows its cloned repo, branch and commit', { skip }, async () => {
-  const line = await page.eval(new Function(`
-    const uses = ${laneOf('app')}.querySelector('.node .uses');
-    return uses && { title: uses.title, text: uses.querySelector('.uses-text').textContent, href: uses.getAttribute('href'), icon: uses.querySelector('.icon')?.className, badge: uses.querySelector('.badge')?.title, badgeText: uses.querySelector('.badge')?.textContent };
+test('the clone node shows the cloned ref and commit, the deploy line only the repo', { skip }, async () => {
+  const view = await page.eval(new Function(`
+    const lane = ${laneOf('app')};
+    const uses = lane.querySelector('.node .uses');
+    const target = lane.querySelector('.node.clone-target');
+    const meta = target?.querySelector('.node-head .meta');
+    return {
+      line: uses.querySelector('.uses-text').textContent, href: uses.getAttribute('href'),
+      icon: uses.querySelector('.icon')?.className, lineBadge: uses.querySelector('.badge'),
+      meta: meta?.textContent, metaTitle: meta?.title,
+      badge: target?.querySelector('.node-head .badge')?.title, badgeText: target?.querySelector('.node-head .badge')?.textContent,
+    };
   `));
-  assert.ok(line, 'no uses line in the app node');
-  assert.equal(line.text, '↳ conf · v2 @ c0ffee00');
-  assert.equal(line.href, `https://gitlab.com/top/conf/-/commit/${CONF_CLONED}`);
-  assert.match(line.icon, /st-success/);
-  // A short mark: a long badge leaves no room for the repo, branch and commit in a 200 px node.
-  assert.equal(line.badge, 'changed after deploy: the branch has newer commits');
-  assert.equal(line.badgeText, '⚠');
-  // The commit comes from a push event, so the tooltip says when it was pushed.
-  assert.match(line.title, /^clones top\/conf branch v2\ncommit c0ffee00/);
-  assert.match(line.title, /\npushed /);
+  // The deploy node keeps a short line where the arrow starts.
+  assert.equal(view.line, '↳ conf');
+  assert.equal(view.href, `https://gitlab.com/top/conf/-/commit/${CONF_CLONED}`);
+  assert.match(view.icon, /st-success/);
+  assert.equal(view.lineBadge, null);
+  // The clone node shows what git clone took: the ref v2 and its commit, not main where its pipeline ran.
+  // The ref and the commit go first: a narrow node cuts the end of the line.
+  assert.match(view.meta, /^v2 @ c0ffee00 · #\d+ · /);
+  assert.doesNotMatch(view.meta, /main/);
+  assert.equal(view.badge, 'changed after deploy: the branch has newer commits');
+  assert.equal(view.badgeText, '⚠');
+  assert.match(view.metaTitle, /^clones top\/conf branch v2\ncommit c0ffee00/);
+  assert.match(view.metaTitle, /\npushed /);
+  assert.match(view.metaTitle, /\npipeline #\d+ ran on main/);
 });
 
 test('a problem line starts with the problem, so a narrow node still shows it', { skip }, async () => {

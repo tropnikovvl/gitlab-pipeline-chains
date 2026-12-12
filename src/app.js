@@ -420,7 +420,10 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
         } catch (e) {
           pause(e);
         }
-        if (raw) clones.push({ node: normalizePipeline(raw, gitlabUrl).node, useIndex });
+        if (!raw) return;
+        // The node shows what git clone took (ref, commit, ⚠): its pipeline may have run on another ref.
+        const { pipeline: _, ...cloned } = dep;
+        clones.push({ node: { ...normalizePipeline(raw, gitlabUrl).node, cloned }, useIndex });
       }));
       clones.sort((a, b) => a.useIndex - b.useIndex);
       setCloneChildren(node, clones);

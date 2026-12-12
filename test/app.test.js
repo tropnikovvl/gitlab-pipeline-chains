@@ -986,6 +986,10 @@ test('the pipeline of the cloned commit becomes a clone child of the deploy node
   const deploy = body.entries[0].chain;
   assert.deepEqual(deploy.children.map((c) => [c.project, c.iid, c.viaClone, c.useIndex]), [['top/conf', '9', true, 0]]);
   assert.deepEqual(deploy.children[0].stages.map((st) => st.name), ['validate']);
+  // What git clone took goes with the node: its own pipeline may have run on another ref.
+  assert.deepEqual(
+    [deploy.children[0].cloned.branch, deploy.children[0].cloned.sha, deploy.children[0].cloned.changedAfter],
+    ['v2', 'c0ffee00c0ffee00', false]);
 });
 
 test('a finished clone child of a reused chain costs no query for 5 min', async (t) => {
