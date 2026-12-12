@@ -881,7 +881,7 @@ test('a deploy lane gets uses on its node, and stats.ms has deps', async (t) => 
   const body = await getChains(s);
   assert.deepEqual(body.entries[0].chain.uses, [{
     project: 'top/conf', branch: 'v2', refType: 'branch', sha: 'c0ffee00c0ffee00', exact: true,
-    pushedAt: '2026-12-11T09:00:00Z', committedAt: null,
+    pushedAt: '2026-12-11T09:00:00Z', nearPushAt: null, committedAt: null,
     commitUrl: 'https://gitlab.com/top/conf/-/commit/c0ffee00c0ffee00',
     pipeline: { iid: '9', status: 'success', webUrl: 'https://gitlab.com/top/conf/-/pipelines/9' },
     changedAfter: true, checkError: null, problem: null,

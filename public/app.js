@@ -170,7 +170,8 @@ function renderUses(dep) {
   const title = [`clones ${dep.project} ${dep.refType === 'tag' ? 'tag' : 'branch'} ${dep.branch}`, `commit ${dep.sha}`,
     dep.pushedAt ? `pushed ${time(dep.pushedAt)}` : null,
     // Without a push event the commit is the last one by date: a rebase can make it wrong.
-    dep.exact ? null : `picked by commit date${dep.committedAt ? ` (${time(dep.committedAt)})` : ''}: no push event found`,
+    dep.nearPushAt ? `a push at ${time(dep.nearPushAt)} came within 10 s of the clone start: the clone may have the newer commit` : null,
+    dep.exact || dep.nearPushAt ? null : `picked by commit date${dep.committedAt ? ` (${time(dep.committedAt)})` : ''}: no push event found`,
     // A failed check must not read as "no pipeline" or as "the branch did not move".
     dep.checkError ? `could not check the commit pipeline and the branch head: ${dep.checkError}`
       : (dep.pipeline ? `pipeline of the commit: ${dep.pipeline.status}` : 'the commit has no pipeline'),

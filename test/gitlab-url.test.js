@@ -58,3 +58,9 @@ test('parseCloneUrl reads $CI_SERVER_URL and ${CI_SERVER_PROTOCOL}', () => {
   assert.equal(parseCloneUrl('${CI_SERVER_URL}/top/conf.git', 'https://example.com/gitlab'), 'top/conf');
   assert.equal(parseCloneUrl('${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/top/conf.git', 'https://gitlab.com'), 'top/conf');
 });
+
+test('parseCloneUrl reads a user and password without a scheme', () => {
+  assert.equal(parseCloneUrl('gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/g/configs.git', 'https://gitlab.com'), 'g/configs');
+  assert.equal(parseCloneUrl('user:pw@gitlab.com/path/to/repo', 'https://gitlab.com'), 'path/to/repo');
+  assert.equal(parseCloneUrl('git@gitlab.com:path/repo.git', 'https://gitlab.com'), 'path/repo');
+});

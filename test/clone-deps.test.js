@@ -97,7 +97,7 @@ test('tag pipeline: the commit of the last push of the tag before the clone, and
   assert.deepEqual(events.query, { action: 'pushed', before: '2026-12-12', per_page: 100 });
   assert.deepEqual(node.uses, [{
     project: 'top/conf', branch: 'v1.4.0', refType: 'tag', sha, exact: true,
-    pushedAt: '2026-12-11T09:00:00Z', committedAt: null,
+    pushedAt: '2026-12-11T09:00:00Z', nearPushAt: null, committedAt: null,
     commitUrl: `${BASE}/top/conf/-/commit/${sha}`,
     pipeline: { iid: '77', status: 'success', webUrl: `${BASE}/top/conf/-/pipelines/77` },
     changedAfter: false, checkError: null, problem: null,
@@ -138,7 +138,7 @@ test('a branch and a tag with the same name: git clone -b takes the branch', asy
   assert.equal(node.uses[0].refType, 'branch');
 });
 
-test("a branch removed before the clone gives 'branch not found'", async () => {
+test("a branch removed before the clone, with no commit and no tag, gives 'branch not found'", async () => {
   const client = fakeClient({ events: { 'top/conf': [push('2026-12-11T09:30:00Z', 'v1.4.0', null, { action: 'removed' }), push('2026-12-11T09:00:00Z', 'v1.4.0', 'old00000')] } });
   const node = deployNode();
   await make(client).deps.attach(node);
@@ -333,15 +333,13 @@ test('REST reads stop at the budget of a refresh: the rest show commit pending u
   const events = { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1', 'aaaa0000', { type: 'tag' }), push('2026-12-11T09:00:00Z', 'v2', 'bbbb0000', { type: 'tag' })] };
   const client = fakeClient({ events });
   const { deps } = make(client);
-  deps.startRefresh(1);
   const a = deployNode({ ref: 'v1' });
   const b = deployNode({ id: 501, ref: 'v2' });
-  await deps.attach([a, b]);
+  await deps.attach([a, b], { budget: { left: 1 } });
   assert.equal(restTo(client, '/events').length, 1);
   assert.deepEqual([a, b].map((n) => n.uses[0].problem).sort(), ['commit pending', null].sort());
-  deps.startRefresh(1);
   const c = deployNode({ id: 501, ref: 'v2' });
-  await deps.attach(c);
+  await deps.attach(c, { budget: { left: 1 } });
   assert.equal(c.uses[0].sha, 'bbbb0000');
 });
 
@@ -351,7 +349,6 @@ test('offline attach makes no GitLab call and fills new nodes from the caches', 
   await deps.attach(deployNode());
   const n = client.calls();
   advance(10 * 60_000);
-  deps.startRefresh(0);
   const rebuilt = deployNode();
   await deps.attach(rebuilt, { offline: true });
   assert.equal(client.calls(), n);
@@ -393,4 +390,39 @@ test('without CLONE_JOB every pipeline of a project with the variable clones at 
   assert.equal(node.uses[0].sha, 'early000');
   assert.equal(restTo(client, '/events')[0].query.before, '2026-12-12');
   assert.equal(waiting.uses[0].problem, 'not cloned yet');
+});
+
+test('each REST call of a commit lookup counts, and a spent budget is not kept as a failure', async () => {
+  const client = fakeClient({ commits: { 'top/conf#refs/heads/v1.4.0': [], 'top/conf#refs/tags/v1.4.0': [commit('tagged00')] } });
+  const { deps } = make(client);
+  const node = deployNode();
+  const budget = { left: 2 };
+  await deps.attach(node, { budget });
+  // events and refs/heads: 2 calls; refs/tags would be the third.
+  assert.equal(node.uses[0].problem, 'commit pending');
+  assert.equal(budget.left, 0);
+  const again = deployNode();
+  await deps.attach(again, { budget: { left: 3 } });
+  assert.equal(again.uses[0].sha, 'tagged00');
+});
+
+test('a removed branch falls back to a tag of the same name', async () => {
+  const client = fakeClient({
+    events: { 'top/conf': [push('2026-12-11T09:30:00Z', 'v2', null, { action: 'removed' })] },
+    commits: { 'top/conf#refs/heads/v2': [], 'top/conf#refs/tags/v2': [commit('tagged00')] },
+  });
+  const node = deployNode({ ref: 'v2' });
+  await make(client).deps.attach(node);
+  assert.equal(node.uses[0].sha, 'tagged00');
+  assert.equal(node.uses[0].refType, 'tag');
+});
+
+test('a push event within 10 s after the clone start makes the commit not exact', async () => {
+  // GitLab writes the event a few seconds after the push: this push may be before the clone.
+  const client = fakeClient({ events: { 'top/conf': [push('2026-12-11T10:00:04Z', 'v1.4.0', 'new00000'), push('2026-12-11T09:00:00Z', 'v1.4.0', 'old00000')] } });
+  const node = deployNode();
+  await make(client).deps.attach(node);
+  assert.equal(node.uses[0].sha, 'old00000');
+  assert.equal(node.uses[0].exact, false);
+  assert.equal(node.uses[0].nearPushAt, '2026-12-11T10:00:04Z');
 });

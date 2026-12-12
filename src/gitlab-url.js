@@ -31,7 +31,8 @@ export function parseCloneUrl(value, gitlabUrl) {
   if (!text) return null;
   // scp-like SSH, user@host:path, has no scheme and a colon after the host.
   if (!text.includes('://')) {
-    const scp = text.match(/^(?:[^@/]+@)?([^/:]+):(?!\d+\/)(.+)$/);
+    // The user has no colon and the host no @, so `user:pw@host/path` is not read as scp.
+    const scp = text.match(/^(?:[^@/:]+@)?([^/:@]+):(?!\d+\/)(?![^/]*@)(.+)$/);
     if (scp) text = `ssh://${scp[1]}/${scp[2]}`;
   }
   let u;

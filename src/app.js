@@ -8,7 +8,7 @@ import { createTagNames } from './latest-pipeline.js';
 import { lookupStarts } from './lookup.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createVariableResolver } from './variables.js';
-import { createCloneDeps } from './clone-deps.js';
+import { createCloneDeps, CLONE_READS_PER_REFRESH } from './clone-deps.js';
 import { buildChain, createPipelineSource, chainRefs, normalizePipeline, setCloneChildren, ACTIVE_STATUSES, FINISHED_RECHECK_MS } from './chain.js';
 import { createPipelineCache } from './pipeline-cache.js';
 import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
@@ -356,7 +356,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     const entries = await Promise.all(lanes.map((w) => chainFor(w, starts.get(w.id), shared, options)));
     if (timing) timing.chains = performance.now() - t;
     t = performance.now();
-    await attachDeps(entries, options.force, shared);
+    await attachDeps(entries, options.force, shared, options.budgets);
     if (timing) timing.deps = performance.now() - t;
     return entries;
   }
@@ -371,20 +371,18 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   // and a dep that waited for the read budget resolves now. Old data keeps its last deps.
   // During a 429 pause or near the rate limit, the deps come from the caches only, so a chain
   // that was rebuilt in this refresh still shows them. An error never fails a lane; a 429 starts the pause.
-  async function attachDeps(entries, force, source) {
+  // budgets: the read budgets of this request, so a lane refresh and a full refresh that run at
+  // the same time do not change each other's.
+  async function attachDeps(entries, force, source, budgets = newBudgets(LANE_VARIABLE_READS)) {
     if (!cloneDeps) return;
     const offline = now() < blockedUntil || savingRequests();
-    if (offline) {
-      variables.startRefresh(0);
-      cloneDeps.startRefresh(0);
-    }
     const roots = entries.filter((e) => e.chain && !e.stale).map((e) => e.chain);
     const pause = (e) => {
       if (e instanceof GitlabAuthError) throw e;
       if (e instanceof GitlabError && e.status === 429) blockedUntil = Math.max(blockedUntil, now() + (e.retryAfterSec ?? 60) * 1000);
     };
     try {
-      await cloneDeps.attach(roots, { force, offline });
+      await cloneDeps.attach(roots, { force, offline, budget: budgets.reads, variableBudget: budgets.variables });
     } catch (e) {
       pause(e);
     }
@@ -420,22 +418,24 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     }));
   }
 
+  // Read budgets of one request: variable scopes and REST calls of the deps stage.
+  const newBudgets = (reads) => ({ variables: variables?.budget(reads) ?? null, reads: { left: reads } });
+
   const newSource = (force = false) => createPipelineSource({ client, cache: pipelineCache, force });
 
   // stats.ms: the time of each stage, so a slow refresh shows where the time goes.
   async function computeChains({ force = false } = {}) {
     const timing = { groups: 0, branches: 0, lookup: 0, chains: 0, deps: 0, total: 0 };
-    // Each full refresh may read a limited number of CI/CD variables, pipelines and push events.
-    variables?.startRefresh();
-    cloneDeps?.startRefresh();
     const t = performance.now();
-    const [result, requests] = await countRequests(() => buildAll(force, timing));
+    // Each full refresh may read a limited number of CI/CD variables, pipelines and push events.
+    const budgets = newBudgets(CLONE_READS_PER_REFRESH);
+    const [result, requests] = await countRequests(() => buildAll(force, timing, budgets));
     timing.total = performance.now() - t;
     const ms = Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, Math.round(v)]));
     return { ...result, stats: { gitlabRequests: requests, ms } };
   }
 
-  async function buildAll(force, timing) {
+  async function buildAll(force, timing, budgets) {
     generation += 1;
     const gen = generation;
     const { lanes: list, groups, branchSets } = await readLanes({ timing });
@@ -448,7 +448,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     } else {
       const saving = savingRequests();
       const waits = (w) => saving && checks.get(w.id)?.finished && lastGood.has(w.id);
-      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force, gen }, timing);
+      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force, gen, budgets }, timing);
       const byId = new Map(built.map((e) => [e.watch.id, e]));
       entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
       pipelineCache.sweep();
@@ -486,9 +486,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       if (watch.ref?.type === 'active-branches') throw new HttpError(404, 'Not a lane');
       if (now() < blockedUntil) return fromLastGood(watch, RATE_LIMIT_MESSAGE);
       // The ↻ of a lane reads the variable of its own deploy nodes even after a full refresh spent the budget.
-      variables?.ensureBudget(LANE_VARIABLE_READS);
-      cloneDeps?.ensureBudget(LANE_VARIABLE_READS);
-      return (await buildEntries([watch], newSource(true), { force: true }))[0];
+      return (await buildEntries([watch], newSource(true), { force: true, budgets: newBudgets(LANE_VARIABLE_READS) }))[0];
     });
     const rateLimitedUntil = now() < blockedUntil ? blockedUntil : null;
     if (cached) {

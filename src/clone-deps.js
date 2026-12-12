@@ -8,13 +8,19 @@ const NOT_STARTED = new Set(['created', 'manual', 'skipped', 'scheduled', 'pendi
 
 // A 403 on the cloned project or a pipeline is kept this long, other failures FINISHED_RECHECK_MS.
 export const DENIED_TTL_MS = 3_600_000;
-// REST reads (pipeline variables, push events with their fallback) of one full refresh. The rest
+// REST calls (pipeline variables, push events, commits by date) of one full refresh. The rest
 // show "commit pending" and resolve in the next refreshes, so a first refresh of many deploy
 // pipelines stays far from the 100 per minute limit.
 export const CLONE_READS_PER_REFRESH = 20;
 
-// Thrown when the REST budget of this refresh is spent.
+// Thrown when the REST budget of this request is spent. It is not kept as a failure.
 class BudgetSpent extends Error {}
+
+// Every REST call takes one read from the budget of its request: { left }.
+function spend(budget) {
+  if (budget.left <= 0) throw new BudgetSpent('commit pending');
+  budget.left -= 1;
+}
 
 // A 429 and a 401 stop the whole refresh: the server pauses or shows the auth error.
 const fatal = (e) => e?.status === 429 || e?.status === 401;
@@ -48,16 +54,26 @@ function cloneJob(node, pattern) {
   return started.reduce((a, b) => (Date.parse(b.startedAt) > Date.parse(a.startedAt) ? b : a));
 }
 
+// GitLab writes a push event a few seconds after the push. An event this soon after the clone
+// start may be a push that the clone already took, so the commit is then not exact.
+export const NEAR_PUSH_MS = 10_000;
+
 // The ref that `git clone -b <name>` took at `at`, from push events (newest first): the branch
-// if it existed then, else the tag. undefined: no event of this name before `at`.
+// if it existed then, else the tag. undefined: no event with a commit, so the caller falls back
+// to the commits by date (a removed branch can still have a tag of the same name).
 function refAt(events, name, at) {
-  const before = events.filter((e) => e.push_data?.ref === name && Date.parse(e.created_at) <= Date.parse(at));
-  if (!before.length) return undefined;
+  const t = Date.parse(at);
+  const mine = events.filter((e) => e.push_data?.ref === name);
+  const before = mine.filter((e) => Date.parse(e.created_at) <= t);
+  const near = mine.filter((e) => Date.parse(e.created_at) > t && Date.parse(e.created_at) <= t + NEAR_PUSH_MS);
+  const nearPushAt = near.at(-1)?.created_at ?? null;
   for (const type of ['branch', 'tag']) {
     const last = before.find((e) => e.push_data.ref_type === type);
-    if (last?.push_data.commit_to) return { sha: last.push_data.commit_to, refType: type, pushedAt: last.created_at, exact: true };
+    if (last?.push_data.commit_to) {
+      return { sha: last.push_data.commit_to, refType: type, pushedAt: last.created_at, exact: !nearPushAt, nearPushAt };
+    }
   }
-  return null;
+  return undefined;
 }
 
 const KEEP = Symbol('keep the last uses');
@@ -76,16 +92,12 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   // Keeps the promise, so lanes that show the same pipeline share one call. A result is kept for
   // the process. A failure is kept for a while, so a broken project does not cost calls on every
   // refresh: a 403 for DENIED_TTL_MS, others for FINISHED_RECHECK_MS. A 429 or a 401 is not kept.
-  let budget = CLONE_READS_PER_REFRESH;
-
   function memo(map, key, load) {
     const hit = map.get(key);
     if (hit && (hit.expires === null || now() < hit.expires)) return hit.promise;
-    if (budget <= 0) return Promise.reject(new BudgetSpent('commit pending'));
-    budget -= 1;
     const entry = { promise: null, expires: null };
     entry.promise = load().catch((e) => {
-      if (fatal(e)) map.delete(key);
+      if (fatal(e) || e instanceof BudgetSpent) map.delete(key);
       else entry.expires = now() + (e.status === 403 ? DENIED_TTL_MS : FINISHED_RECHECK_MS);
       throw e;
     });
@@ -95,8 +107,9 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
 
   const denied = (e, text) => (e?.status === 403 ? new GitlabError(text, 403) : e);
 
-  function readPipelineVars(node) {
+  function readPipelineVars(node, budget) {
     return memo(pipelineVars, `${node.project}#${pipelineId(node)}`, async () => {
+      spend(budget);
       try {
         const list = await client.rest(`/projects/${projectId(node.project)}/pipelines/${pipelineId(node)}/variables`);
         return Array.isArray(list) ? list : [];
@@ -108,21 +121,22 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   }
 
   // tagOnly: the pipeline variables are not read, so a job that has not run costs no call.
-  async function branchOf(node, { tagOnly = false } = {}) {
+  async function branchOf(node, budget, { tagOnly = false } = {}) {
     for (const name of clone.branchFrom) {
       if (name === 'CI_COMMIT_TAG') {
         if (node.tag) return node.ref;
         continue;
       }
       if (tagOnly) return null;
-      const v = (await readPipelineVars(node)).find((x) => x.key === name)?.value;
+      const v = (await readPipelineVars(node, budget)).find((x) => x.key === name)?.value;
       if (v) return v;
     }
     return null;
   }
 
   // The last commit of a ref by date, or null. A 404 means no such ref.
-  async function lastCommit(project, query) {
+  async function lastCommit(project, query, budget) {
+    spend(budget);
     try {
       const list = await client.rest(`/projects/${projectId(project)}/repository/commits`, { ...query, per_page: 1 });
       return list?.[0] ?? null;
@@ -133,19 +147,21 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   }
 
   // { sha, refType, pushedAt, committedAt, exact } | null (no such branch or tag at that time).
-  function commitAt(project, branch, startedAt) {
+  function commitAt(project, branch, startedAt, budget) {
     return memo(commits, `${project}#${branch}#${startedAt}`, async () => {
+      spend(budget);
       try {
         const events = await client.rest(`/projects/${projectId(project)}/events`, { action: 'pushed', before: dayAfter(startedAt), per_page: 100 });
         const found = refAt(Array.isArray(events) ? events : [], branch, startedAt);
-        if (found !== undefined) return found && { ...found, committedAt: null };
+        if (found) return { ...found, committedAt: null };
         // No push event in the newest 100: the last commit by date, the branch first, like git clone -b.
-        const onBranch = await lastCommit(project, { ref_name: `refs/heads/${branch}`, until: startedAt });
-        if (onBranch) return { sha: onBranch.id, refType: 'branch', pushedAt: null, committedAt: onBranch.committed_date ?? null, exact: false };
-        const onTag = await lastCommit(project, { ref_name: `refs/tags/${branch}` });
-        if (onTag) return { sha: onTag.id, refType: 'tag', pushedAt: null, committedAt: onTag.committed_date ?? null, exact: false };
+        const onBranch = await lastCommit(project, { ref_name: `refs/heads/${branch}`, until: startedAt }, budget);
+        if (onBranch) return { sha: onBranch.id, refType: 'branch', pushedAt: null, nearPushAt: null, committedAt: onBranch.committed_date ?? null, exact: false };
+        const onTag = await lastCommit(project, { ref_name: `refs/tags/${branch}` }, budget);
+        if (onTag) return { sha: onTag.id, refType: 'tag', pushedAt: null, nearPushAt: null, committedAt: onTag.committed_date ?? null, exact: false };
         return null;
       } catch (e) {
+        if (e instanceof BudgetSpent) throw e;
         if (e instanceof GitlabNotFoundError) throw new GitlabNotFoundError(`${project} is not found or not visible to the token`);
         throw denied(e, `no access to ${project}`);
       }
@@ -153,13 +169,13 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   }
 
   // The first part of a dep: everything that needs per-node REST calls.
-  async function resolveNode(node) {
+  async function resolveNode(node, { budget, variableBudget }) {
     const job = cloneJob(node, clone.jobPattern);
     if (!job) return null;
-    const v = await variables.resolve(node.project, clone.variable);
+    const v = await variables.resolve(node.project, clone.variable, variableBudget);
     if (v === null) return null;
     const dep = {
-      project: null, branch: null, refType: null, sha: null, exact: false, pushedAt: null, committedAt: null,
+      project: null, branch: null, refType: null, sha: null, exact: false, pushedAt: null, nearPushAt: null, committedAt: null,
       commitUrl: null, pipeline: null, changedAfter: false, checkError: null, problem: null,
     };
     if (v.pending) return { ...dep, problem: 'variable pending' };
@@ -168,11 +184,11 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
     if (!dep.project) return { ...dep, problem: `${clone.variable} is not a link to ${new URL(gitlabUrl).host}` };
     try {
       if (!job.startedAt || NOT_STARTED.has(job.status)) {
-        return { ...dep, branch: await branchOf(node, { tagOnly: true }), problem: 'not cloned yet' };
+        return { ...dep, branch: await branchOf(node, budget, { tagOnly: true }), problem: 'not cloned yet' };
       }
-      dep.branch = await branchOf(node);
+      dep.branch = await branchOf(node, budget);
       if (!dep.branch) return { ...dep, problem: 'branch unknown' };
-      const c = await commitAt(dep.project, dep.branch, job.startedAt);
+      const c = await commitAt(dep.project, dep.branch, job.startedAt, budget);
       if (!c) return { ...dep, problem: 'branch not found' };
       return { ...dep, ...c, commitUrl: `${gitlabUrl}/${dep.project}/-/commit/${c.sha}` };
     } catch (e) {
@@ -235,24 +251,17 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   }
 
   return {
-    // Each full refresh may read CLONE_READS_PER_REFRESH times; reads = 0 uses only the caches.
-    startRefresh(reads = CLONE_READS_PER_REFRESH) {
-      budget = reads;
-    },
-
-    // A lane refresh reads its own few pipelines even after a full refresh spent the budget.
-    ensureBudget(reads) {
-      budget = Math.max(budget, reads);
-    },
-
     // Sets node.uses on every pipeline node of one chain tree or of an array of trees.
     // A 429 or a 401 is thrown after the other nodes got their deps. A node whose own
     // resolution hit it keeps its last uses.
     // offline: no GitLab call at all; nodes get what the caches know.
-    async attach(roots, { force = false, offline = false } = {}) {
+    // budget: the REST reads of this request, { left }; every call takes one. variableBudget: the
+    // variable scope reads, passed to the resolver. Each request has its own budgets.
+    async attach(roots, { force = false, offline = false, budget = { left: CLONE_READS_PER_REFRESH }, variableBudget } = {}) {
       const nodes = pipelineNodes(Array.isArray(roots) ? roots : [roots]);
+      const ctx = offline ? { budget: { left: 0 }, variableBudget: { left: 0 } } : { budget, variableBudget };
       let thrown = null;
-      const deps = await Promise.all(nodes.map((n) => resolveNode(n).catch((e) => {
+      const deps = await Promise.all(nodes.map((n) => resolveNode(n, ctx).catch((e) => {
         thrown ??= e;
         return KEEP;
       })));

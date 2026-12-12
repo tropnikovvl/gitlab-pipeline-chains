@@ -56,7 +56,6 @@ test('defined nowhere gives null and is cached for 1 hour', async () => {
   assert.equal(await r.resolve('a/app', KEY), null);
   assert.equal(client.reads.length, 2);
   t = 3_600_001;
-  r.startRefresh();
   assert.equal(await r.resolve('a/app', KEY), null);
   assert.equal(client.reads.length, 4);
 });
@@ -76,17 +75,17 @@ test('a 429 is thrown', async () => {
   await assert.rejects(r.resolve('a/app', KEY), (e) => e.status === 429);
 });
 
-test('budget: the 21st read in one refresh gives pending, startRefresh restores it', async () => {
+test('budget: the 21st read with one budget gives pending, a new budget reads it', async () => {
   const values = {};
   for (let i = 0; i < 21; i++) values[`project:g${i}/app`] = `v${i}`;
   const client = fakeClient(values);
   const r = createVariableResolver({ client });
-  r.startRefresh();
-  for (let i = 0; i < 20; i++) assert.equal((await r.resolve(`g${i}/app`, KEY)).value, `v${i}`);
-  assert.deepEqual(await r.resolve('g20/app', KEY), { pending: true });
+  const budget = r.budget();
+  assert.deepEqual(budget, { left: 20 });
+  for (let i = 0; i < 20; i++) assert.equal((await r.resolve(`g${i}/app`, KEY, budget)).value, `v${i}`);
+  assert.deepEqual(await r.resolve('g20/app', KEY, budget), { pending: true });
   assert.equal(client.reads.length, 20);
-  r.startRefresh();
-  assert.equal((await r.resolve('g20/app', KEY)).value, 'v20');
+  assert.equal((await r.resolve('g20/app', KEY, r.budget())).value, 'v20');
 });
 
 test('a 5xx gives an error and is read again next time', async () => {
@@ -135,15 +134,16 @@ test('a 409 without a * scope gives an error that is kept like a 403', async () 
   assert.equal(n, 2);
 });
 
-test('ensureBudget gives a lane refresh reads after a full refresh spent them', async () => {
+test('two requests at the same time keep their own budgets', async () => {
   const values = {};
   for (let i = 0; i < 3; i++) values[`project:g${i}/app`] = `v${i}`;
-  const r = createVariableResolver({ client: fakeClient(values), readsPerRefresh: 2 });
-  await r.resolve('g0/app', KEY);
-  await r.resolve('g1/app', KEY);
-  assert.deepEqual(await r.resolve('g2/app', KEY), { pending: true });
-  r.ensureBudget(1);
-  assert.equal((await r.resolve('g2/app', KEY)).value, 'v2');
+  const r = createVariableResolver({ client: fakeClient(values) });
+  const spent = { left: 0 };
+  const lane = { left: 5 };
+  const [a, b] = await Promise.all([r.resolve('g0/app', KEY, spent), r.resolve('g1/app', KEY, lane)]);
+  assert.deepEqual(a, { pending: true });
+  assert.equal(b.value, 'v1');
+  assert.deepEqual([spent.left, lane.left], [0, 4]);
 });
 
 test('an expired value is used while the budget is spent, and read again in a later refresh', async () => {
@@ -152,10 +152,8 @@ test('an expired value is used while the budget is spent, and read again in a la
   const r = createVariableResolver({ client, now: () => t, readsPerRefresh: 1 });
   assert.equal((await r.resolve('a/app', KEY)).value, 'v1');
   t = 3_600_001;
-  r.startRefresh(0);
-  assert.deepEqual(await r.resolve('a/app', KEY), { value: 'v1', scope: 'project' });
+  assert.deepEqual(await r.resolve('a/app', KEY, { left: 0 }), { value: 'v1', scope: 'project' });
   assert.equal(client.reads.length, 1);
-  r.startRefresh();
   await r.resolve('a/app', KEY);
   assert.equal(client.reads.length, 2);
 });

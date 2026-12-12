@@ -15,12 +15,12 @@ function parents(project) {
 // parent group from the nearest to the top. Every scope result is kept for ttlMs, also
 // "not defined here" (404), "no access" (403) and "several environments without *" (409),
 // so projects of one group share the group reads.
-// A full refresh may read at most readsPerRefresh scopes; the rest resolve in later refreshes.
+// One request may read at most its budget of scopes (readsPerRefresh for a full refresh); the rest
+// resolve in later refreshes.
 export function createVariableResolver({ client, now = Date.now, ttlMs = VARIABLE_TTL_MS, readsPerRefresh = VARIABLE_READS_PER_REFRESH }) {
   // scope#key -> { at, result: { value } | { missing: true } | { denied: true } }
   const cache = new Map();
   const inFlight = new Map();
-  let budget = readsPerRefresh;
 
   async function read(kind, path, key) {
     const url = `/${kind === 'project' ? 'projects' : 'groups'}/${projectId(path)}/variables/${encodeURIComponent(key)}`;
@@ -51,14 +51,14 @@ export function createVariableResolver({ client, now = Date.now, ttlMs = VARIABL
 
   // One scope: from the cache, from a read in flight, or a new read if the budget allows it.
   // Returns undefined when the budget is spent.
-  function scopeResult(kind, path, key) {
+  function scopeResult(kind, path, key, budget) {
     const id = `${kind}:${path}#${key}`;
     const hit = cache.get(id);
     if (hit && now() - hit.at < ttlMs) return hit.result;
     if (inFlight.has(id)) return inFlight.get(id);
     // With the budget spent, an expired value is still better than "pending". A later refresh reads it.
-    if (budget <= 0) return hit ? hit.result : undefined;
-    budget -= 1;
+    if (budget.left <= 0) return hit ? hit.result : undefined;
+    budget.left -= 1;
     const p = read(kind, path, key).then(
       (result) => {
         // A timeout or a 5xx is not kept: the next refresh reads the scope again.
@@ -71,24 +71,20 @@ export function createVariableResolver({ client, now = Date.now, ttlMs = VARIABL
   }
 
   return {
-    // reads = 0: this refresh uses only cached values (a 429 pause or the RESERVE saving mode).
-    startRefresh(reads = readsPerRefresh) {
-      budget = reads;
-    },
-
-    // A lane refresh reads its own few scopes even after a full refresh spent the budget.
-    ensureBudget(reads) {
-      budget = Math.max(budget, reads);
+    // The read budget of one request: { left }. Each request (a full refresh, a lane refresh) has its
+    // own, so requests that run at the same time do not change each other's. left = 0: cache only.
+    budget(reads = readsPerRefresh) {
+      return { left: reads };
     },
 
     // { value, scope } | null | { error } | { pending: true }. scope is 'project' or a group path.
     // null: no readable scope defines the key. Scopes the token cannot read (403) are skipped, so a
     // project without the right gets no line.
     // A 429 and a 401 are thrown, so the server's rate limit pause and auth error handle them.
-    async resolve(project, key) {
+    async resolve(project, key, budget = { left: readsPerRefresh }) {
       const scopes = [['project', project], ...parents(project).map((g) => ['group', g])];
       for (const [kind, path] of scopes) {
-        const pending = scopeResult(kind, path, key);
+        const pending = scopeResult(kind, path, key, budget);
         if (pending === undefined) return { pending: true };
         const result = await pending;
         // A 403 is the usual answer to a Developer token: the next scope may still be readable.
