@@ -5,7 +5,7 @@ import { loadConfig } from '../src/config.js';
 test('defaults', () => {
   const { clone, ...rest } = loadConfig({ GITLAB_TOKEN: 't' });
   assert.deepEqual(rest,
-    { token: 't', gitlabUrl: 'https://gitlab.com', port: 3000, watchesPath: 'watches.json', cacheSec: 20 });
+    { token: 't', gitlabUrl: 'https://gitlab.com', port: 3000, watchesPath: 'watches.json', cacheSec: 20, logLevel: 'info' });
   assert.deepEqual(clone.branchFrom, ['CI_COMMIT_TAG', 'RELEASE_REVISION']);
   // Any job name with the word deploy, in any case.
   for (const name of ['deploy', 'Deploy-prod', 'k8s:deploy', 'pre-deploy']) assert.ok(clone.jobPattern.test(name), name);
@@ -42,4 +42,10 @@ test('an empty CLONE_JOB turns the job match off, an unset one keeps deploy', ()
   assert.equal(loadConfig({ GITLAB_TOKEN: 't', CLONE_JOB: '' }).clone.jobPattern, null);
   assert.equal(loadConfig({ GITLAB_TOKEN: 't', CLONE_JOB: '  ' }).clone.jobPattern, null);
   assert.equal(loadConfig({ GITLAB_TOKEN: 't' }).clone.jobPattern.source, 'deploy');
+});
+
+test('LOG_LEVEL picks the level, another value throws', () => {
+  assert.equal(loadConfig({ GITLAB_TOKEN: 't', LOG_LEVEL: 'debug' }).logLevel, 'debug');
+  assert.equal(loadConfig({ GITLAB_TOKEN: 't', LOG_LEVEL: '' }).logLevel, 'info');
+  assert.throws(() => loadConfig({ GITLAB_TOKEN: 't', LOG_LEVEL: 'trace' }), /LOG_LEVEL must be one of error, warn, info, debug/);
 });

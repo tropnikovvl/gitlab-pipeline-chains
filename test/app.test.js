@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
 import { GitlabError, GitlabAuthError, GitlabNotFoundError } from '../src/gitlab-client.js';
+import { createLogger } from '../src/log.js';
 import { standardChain, fakeGraphqlClient, pipeline, job } from './fixtures/pipelines.js';
 
 const PUBLIC = new URL('../public/', import.meta.url).pathname;
@@ -36,7 +37,7 @@ async function start({ watches = [], rest, restPage, raw, branches, heads, shaPi
   const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, ...options }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  return { base, close: () => new Promise((r) => server.close(r)) };
+  return { base, watchesPath, close: () => new Promise((r) => server.close(r)) };
 }
 
 const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -1004,6 +1005,254 @@ test('a finished clone child of a reused chain costs no query for 5 min', async 
   const second = await getChains(s);
   assert.equal(second.entries[0].chain.children[0].project, 'top/conf');
   assert.equal(second.stats.gitlabRequests, 1, 'only the start lookup');
+});
+
+// Log lines of one app, at debug level.
+function logLines() {
+  const lines = [];
+  const log = createLogger({ level: 'debug', write: (l) => lines.push(l) });
+  const count = (re) => lines.filter((l) => re.test(l)).length;
+  return { lines, log, count };
+}
+const rateLimited = (sec) => {
+  const e = new GitlabError('GitLab responded 429', 429);
+  e.retryAfterSec = sec;
+  return e;
+};
+
+test('log: refresh writes one info line with counts', async (t) => {
+  const L = logLines();
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], options: { log: L.log } });
+  t.after(s.close);
+  await getChains(s);
+  assert.equal(L.count(/ INFO  refresh gen=1 fresh=false lanes=1 errors=0 stale=0 requests=\d+ ms=\d+ /), 1, L.lines.join(''));
+});
+
+test('log: a cached answer writes no refresh line', async (t) => {
+  const L = logLines();
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], options: { log: L.log, cacheMs: 60_000 } });
+  t.after(s.close);
+  await getChains(s);
+  await getChains(s);
+  assert.equal(L.count(/ INFO  refresh /), 1);
+});
+
+test('log: a lane refresh writes a line', async (t) => {
+  const L = logLines();
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], options: { log: L.log } });
+  t.after(s.close);
+  await refreshOne(s, 'ok');
+  assert.equal(L.count(/ INFO  lane refresh lane=ok requests=\d+ ms=\d+\n/), 1, L.lines.join(''));
+});
+
+test('log: the same lane error twice writes one line', async (t) => {
+  const L = logLines();
+  const s = await start({
+    watches: [twoWatches[1]], rest: () => { throw new GitlabNotFoundError('Not found in GitLab (404)'); },
+    options: { log: L.log, cacheMs: 0 },
+  });
+  t.after(s.close);
+  await Promise.all([getChains(s), getChains(s), refreshOne(s, 'ok')]);
+  await getChains(s);
+  assert.equal(L.count(/ WARN  lane error lane=ok project=group\/backend err="Project group\/backend is not found or not visible to the token" stale=false\n/), 1, L.lines.join(''));
+});
+
+test('log: lane ok after an error', async (t) => {
+  const L = logLines();
+  let fail = true;
+  const s = await start({
+    watches: [twoWatches[1]],
+    rest: () => { if (fail) throw new GitlabNotFoundError(); return [{ iid: 4812 }]; },
+    options: { log: L.log, cacheMs: 0 },
+  });
+  t.after(s.close);
+  await getChains(s);
+  fail = false;
+  await getChains(s);
+  await getChains(s);
+  assert.equal(L.count(/ WARN  lane error lane=ok /), 1);
+  assert.equal(L.count(/ INFO  lane ok lane=ok project=group\/backend\n/), 1, L.lines.join(''));
+});
+
+test('log: rate limit pause start and end', async (t) => {
+  const L = logLines();
+  const clock = { t: Date.parse('2026-12-12T12:00:00Z') };
+  let limited = true;
+  const s = await start({
+    watches: [twoWatches[1]],
+    rest: () => { if (limited) throw rateLimited(30); return [{ iid: 4812 }]; },
+    options: { log: L.log, cacheMs: 0, now: () => clock.t },
+  });
+  t.after(s.close);
+  await getChains(s);
+  assert.equal(L.count(/ WARN  rate limit pause until=2026-12-12T12:00:30.000Z retryAfterSec=30\n/), 1, L.lines.join(''));
+  await getChains(s);
+  assert.equal(L.count(/rate limit pause over/), 0);
+  clock.t += 31_000;
+  limited = false;
+  await getChains(s);
+  await getChains(s);
+  assert.equal(L.count(/ INFO  rate limit pause over\n/), 1, L.lines.join(''));
+  assert.equal(L.count(/ WARN  rate limit pause /), 1);
+});
+
+test('log: a shorter Retry-After inside a pause writes nothing', async (t) => {
+  const L = logLines();
+  const waits = [60, 10];
+  const s = await start({
+    watches: [twoWatches[1]], rest: () => { throw rateLimited(waits.shift() ?? 10); },
+    options: { log: L.log, cacheMs: 0 },
+  });
+  t.after(s.close);
+  await Promise.all([getChains(s), refreshOne(s, 'ok')]);
+  assert.equal(L.count(/ WARN  rate limit pause /), 1, L.lines.join(''));
+});
+
+test('log: saving mode transitions', async (t) => {
+  const L = logLines();
+  const clock = { t: Date.parse('2026-12-12T12:00:00Z') };
+  const rateLimit = {};
+  const s = await start({
+    watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], rateLimit,
+    options: { log: L.log, cacheMs: 0, now: () => clock.t },
+  });
+  t.after(s.close);
+  await getChains(s);
+  Object.assign(rateLimit, { remaining: 5, resetAt: clock.t + 60_000 });
+  await getChains(s);
+  await getChains(s);
+  assert.equal(L.count(/ WARN  saving requests remaining=5 resetAt=2026-12-12T12:01:00.000Z\n/), 1, L.lines.join(''));
+  Object.assign(rateLimit, { remaining: 90 });
+  await getChains(s);
+  assert.equal(L.count(/ INFO  saving requests over remaining=90\n/), 1, L.lines.join(''));
+});
+
+test('log: a rejected token writes one error line', async (t) => {
+  const L = logLines();
+  const s = await start({ watches: twoWatches, rest: () => { throw new GitlabAuthError(); }, options: { log: L.log, cacheMs: 0 } });
+  t.after(s.close);
+  await fetch(`${s.base}/api/chains`);
+  await fetch(`${s.base}/api/chains`);
+  assert.equal(L.count(/ ERROR gitlab rejected the token\n/), 1, L.lines.join(''));
+});
+
+test('log: an HTTP 500 writes the error and the stack', async (t) => {
+  const L = logLines();
+  const s = await start({ raw: '[{ nope', rest: () => [], options: { log: L.log } });
+  t.after(s.close);
+  await fetch(`${s.base}/api/chains`);
+  assert.equal(L.count(/ ERROR http error method=GET path=\/api\/chains status=500 err=.* stack=/), 1, L.lines.join(''));
+});
+
+test('log: watches changed on add', async (t) => {
+  const L = logLines();
+  const s = await start({ rest: () => ({ tag: true, ref: 'v1' }), options: { log: L.log } });
+  t.after(s.close);
+  const { added: [w] } = await (await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r/-/pipelines/5' })).json();
+  assert.equal(L.count(new RegExp(` INFO  watches changed action=add id=${w.id} added=1 skipped=0\\n`)), 1, L.lines.join(''));
+});
+
+test('log: a debug line per HTTP request', async (t) => {
+  const L = logLines();
+  const s = await start({ rest: () => [], options: { log: L.log } });
+  t.after(s.close);
+  await fetch(`${s.base}/api/watches`);
+  assert.equal(L.count(/ DEBUG http method=GET path=\/api\/watches status=200 ms=\d+\n/), 1, L.lines.join(''));
+});
+
+test('log: a lane that falls back to old data writes its error once', async (t) => {
+  const L = logLines();
+  let fail = false;
+  const s = await start({
+    watches: [twoWatches[1]],
+    rest: () => { if (fail) throw new GitlabError('GitLab responded 502', 502); return [{ iid: 4812 }]; },
+    options: { log: L.log, cacheMs: 0 },
+  });
+  t.after(s.close);
+  await getChains(s);
+  fail = true;
+  const { entries } = await getChains(s);
+  await getChains(s);
+  assert.equal(entries[0].stale, true);
+  assert.equal(entries[0].error, null);
+  assert.equal('staleError' in JSON.parse(JSON.stringify(entries[0])), false);
+  assert.equal(L.count(/ WARN  lane error lane=ok project=group\/backend err=.*502.* stale=true\n/), 1, L.lines.join(''));
+  fail = false;
+  await getChains(s);
+  assert.equal(L.count(/ INFO  lane ok lane=ok /), 1);
+});
+
+test('log: an older refresh that ends later writes no lane state', async (t) => {
+  const L = logLines();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let calls = 0;
+  const s = await start({
+    watches: [twoWatches[1]],
+    rest: async () => {
+      calls += 1;
+      if (calls === 1) {
+        await gate;
+        throw new GitlabNotFoundError();
+      }
+      return [{ iid: 4812 }];
+    },
+    options: { log: L.log, cacheMs: 0 },
+  });
+  t.after(s.close);
+  const older = getChains(s);
+  while (calls < 1) await new Promise((r) => setImmediate(r));
+  await (await fetch(`${s.base}/api/chains?fresh=1`)).json();
+  release();
+  await older;
+  assert.equal(L.count(/ lane error /), 0, L.lines.join(''));
+});
+
+test('log: 429s a few ms apart write one pause line', async (t) => {
+  const L = logLines();
+  const clock = { t: Date.parse('2026-12-12T12:00:00Z') };
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let calls = 0;
+  const s = await start({
+    watches: [twoWatches[1]],
+    rest: async () => {
+      calls += 1;
+      await gate;
+      throw rateLimited(30);
+    },
+    // Each reading of the clock is 1 ms later, like Date.now() between two catch blocks.
+    options: { log: L.log, cacheMs: 0, now: () => ++clock.t },
+  });
+  t.after(s.close);
+  // Two full refreshes whose lookups are both in flight when GitLab answers 429.
+  const both = Promise.all([getChains(s), fetch(`${s.base}/api/chains?fresh=1`)]);
+  while (calls < 2) await new Promise((r) => setImmediate(r));
+  release();
+  await both;
+  assert.equal(calls, 2);
+  assert.equal(L.count(/ WARN  rate limit pause /), 1, L.lines.join(''));
+});
+
+test('log: a refresh without GitLab calls keeps the rejected token state', async (t) => {
+  const L = logLines();
+  const s = await start({ watches: [twoWatches[1]], rest: () => { throw new GitlabAuthError(); }, options: { log: L.log, cacheMs: 0 } });
+  t.after(s.close);
+  await fetch(`${s.base}/api/chains`);
+  await writeFile(s.watchesPath, '[]');
+  await fetch(`${s.base}/api/chains`);
+  await writeFile(s.watchesPath, JSON.stringify([twoWatches[1]]));
+  await fetch(`${s.base}/api/chains`);
+  assert.equal(L.count(/ ERROR gitlab rejected the token\n/), 1, L.lines.join(''));
+});
+
+test('log: a thrown undefined still gives a 500 and a log line', async (t) => {
+  const L = logLines();
+  const s = await start({ rest: () => { throw undefined; }, options: { log: L.log } });
+  t.after(s.close);
+  const res = await post(`${s.base}/api/watches`, { url: 'https://gitlab.com/g/r' });
+  assert.equal(res.status, 500);
+  assert.equal(L.count(/ ERROR http error method=POST path=\/api\/watches status=500 err=undefined\n/), 1, L.lines.join(''));
 });
 
 test('GET /api/chains gives the GitLab URL for project links', async (t) => {
