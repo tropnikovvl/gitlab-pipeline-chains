@@ -464,3 +464,27 @@ test('the pipeline of the cloned commit hangs off the uses row with a violet "gi
   assert.equal(view.label, 'git clone');
   assert.ok(Math.abs(view.startY - view.usesMiddle) <= 1, `arrow starts at ${view.startY}, uses row middle ${view.usesMiddle}`);
 });
+
+test('the project name of a lane and of an active-branches header links to the project', { skip }, async () => {
+  const links = await page.eval(() => [...document.querySelectorAll('.lane .name a.repo-link, .branches-head a.repo-link')]
+    .map((a) => [a.textContent, a.getAttribute('href'), a.target]));
+  assert.ok(links.some(([text, href, target]) => text === 'solo/app' && href === 'https://gitlab.com/solo/app' && target === '_blank'), JSON.stringify(links));
+  assert.ok(links.some(([text, href]) => text === 'web' && /^https:\/\/gitlab\.com\/top\/.+\/web$/.test(href)), JSON.stringify(links));
+  // The lane name keeps its text, so search and sorting see the same name.
+  assert.deepEqual(await laneNames(), ['✓ app /', '✗ backend /', '◐ web /', '✓ gateway /', '✓ solo/app /']);
+});
+
+test('an active-branches header links its project name', { skip }, async () => {
+  const other = await startFixtureServer({ watches: [{ id: 'grp', group: 'top', overrides: { 'top/refs/orders': { type: 'active-branches', days: 3 } } }] });
+  try {
+    await page.goto(other.url);
+    await page.waitFor(() => document.querySelector('.branches-head'));
+    const link = await page.eval(() => {
+      const a = document.querySelector('.branches-head a.repo-link');
+      return a && [a.textContent, a.getAttribute('href')];
+    });
+    assert.deepEqual(link, ['orders', 'https://gitlab.com/top/refs/orders']);
+  } finally {
+    await other.close();
+  }
+});

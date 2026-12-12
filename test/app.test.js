@@ -1005,3 +1005,9 @@ test('a finished clone child of a reused chain costs no query for 5 min', async 
   assert.equal(second.entries[0].chain.children[0].project, 'top/conf');
   assert.equal(second.stats.gitlabRequests, 1, 'only the start lookup');
 });
+
+test('GET /api/chains gives the GitLab URL for project links', async (t) => {
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
+  t.after(s.close);
+  assert.equal((await getChains(s)).gitlabUrl, 'https://gitlab.com');
+});

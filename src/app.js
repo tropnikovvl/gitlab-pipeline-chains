@@ -447,7 +447,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     const [result, requests] = await countRequests(() => buildAll(force, timing, budgets));
     timing.total = performance.now() - t;
     const ms = Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, Math.round(v)]));
-    return { ...result, stats: { gitlabRequests: requests, ms } };
+    // gitlabUrl: the page links project names to their GitLab pages.
+    return { ...result, gitlabUrl, stats: { gitlabRequests: requests, ms } };
   }
 
   async function buildAll(force, timing, budgets) {
