@@ -1,9 +1,10 @@
 // GraphQL-shaped pipeline fixtures and a fake client that serves them.
 
-export function job(name, stage, status, { bridge = false, downstream = null, project = 'group/x' } = {}) {
+export function job(name, stage, status, { bridge = false, downstream = null, project = 'group/x', startedAt = null } = {}) {
   return {
     name,
     status,
+    startedAt,
     webPath: `/${project}/-/jobs/${name}`,
     kind: bridge ? 'BRIDGE' : 'BUILD',
     stage: { name: stage },
@@ -11,13 +12,14 @@ export function job(name, stage, status, { bridge = false, downstream = null, pr
   };
 }
 
-export function pipeline({ project, iid, status = 'SUCCESS', ref = 'main', source = 'push', upstream = null, stages, jobs, pages, updatedAt = '2026-12-11T10:05:00Z' }) {
+export function pipeline({ project, iid, status = 'SUCCESS', ref = 'main', tag = false, source = 'push', upstream = null, stages, jobs, pages, updatedAt = '2026-12-11T10:05:00Z' }) {
   const jobNodes = jobs.map((j) => ({ ...j, webPath: `/${project}/-/jobs/${j.name}` }));
   return {
     id: `gid://gitlab/Ci::Pipeline/${project}/${iid}`,
     iid: String(iid),
     status,
     ref,
+    refPath: `refs/${tag ? 'tags' : 'heads'}/${ref}`,
     sha: `sha${iid}0000000000`,
     createdAt: '2026-12-11T10:00:00Z',
     updatedAt,
@@ -73,7 +75,9 @@ const failsRequest = (e) => e.status === 429 || e.status === 401;
 // latest(project, ref) -> iid | null answers Lookup queries. ref is { type, name }.
 // branches(project) -> [branch names] | null answers Branches queries; each branch gets the
 // pipeline from latest(). The default branch is 'main'.
-export function fakeGraphqlClient(pipelines, { latest = () => null, branches = () => null } = {}) {
+// heads(project, branch) -> sha | null answers Heads queries.
+// shaPipeline(project, sha, ref) -> { iid, status } | null answers ShaPipelines queries.
+export function fakeGraphqlClient(pipelines, { latest = () => null, branches = () => null, heads = () => null, shaPipeline = () => null } = {}) {
   const byKey = new Map(pipelines.map((p) => [`${p.project.fullPath}#${p.iid}`, p]));
   const calls = [];
   const queries = [];
@@ -120,6 +124,26 @@ export function fakeGraphqlClient(pipelines, { latest = () => null, branches = (
     return { data, errors: [] };
   }
 
+  async function headsQuery(vars) {
+    const data = {};
+    for (let i = 0; i < aliasCount(vars); i += 1) {
+      const sha = await heads(vars[`p${i}`], vars[`r${i}`]);
+      const lastCommit = sha ? { sha, committedDate: '2026-12-11T09:00:00Z', webPath: `/${vars[`p${i}`]}/-/commit/${sha}` } : null;
+      data[`h${i}`] = { repository: { tree: lastCommit ? { lastCommit } : null } };
+    }
+    return { data, errors: [] };
+  }
+
+  async function shaQuery(vars) {
+    const data = {};
+    for (let i = 0; i < aliasCount(vars); i += 1) {
+      const p = await shaPipeline(vars[`p${i}`], vars[`s${i}`], vars[`r${i}`]);
+      const nodes = p ? [{ iid: String(p.iid), status: p.status, path: `/${vars[`p${i}`]}/-/pipelines/${p.iid}` }] : [];
+      data[`s${i}`] = { ref: { nodes }, any: { nodes } };
+    }
+    return { data, errors: [] };
+  }
+
   // Probe and Details queries: aliases q0.. / d0.. with variables p0, i0, ...
   function pipelineQuery(prefix, vars, pick) {
     const data = {};
@@ -150,6 +174,8 @@ export function fakeGraphqlClient(pipelines, { latest = () => null, branches = (
       queries.push({ name, vars, size: aliasCount(vars) });
       if (name === 'Lookup') return lookup(query, vars);
       if (name === 'Branches') return branchQuery(vars);
+      if (name === 'Heads') return headsQuery(vars);
+      if (name === 'ShaPipelines') return shaQuery(vars);
       if (name === 'Probe') return pipelineQuery('q', vars, (p) => ({ iid: p.iid, status: p.status, updatedAt: p.updatedAt, upstream: p.upstream }));
       // A copy, like JSON from the network: a test that changes a fixture does not change the cache.
       if (name === 'Details') return pipelineQuery('d', vars, (p) => structuredClone(p));

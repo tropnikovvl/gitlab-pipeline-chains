@@ -1,0 +1,8 @@
+# The repository that deployer clones. Its pipeline gives the cloned commit a status.
+stages: [validate]
+
+validate:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+  stage: validate
+  script: [echo "validate configs of $CI_COMMIT_REF_NAME", cat settings.env]

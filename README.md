@@ -15,6 +15,18 @@ Each pipeline shows its jobs and their statuses. The page updates every 30 secon
 
 The list of watched entries is stored in `watches.json`. You can edit this file by hand.
 
+## Clone dependencies
+
+A deploy job can run `git clone` of another repository inside a container, for example a configs repository. GitLab does not link the two pipelines. The page can still show which commit the deploy used.
+
+1. Set `CLONE_URL_VARIABLE` in `.env` to the name of the CI/CD variable that holds the clone URL, for example `ORIGIN_CLONE_URL`. Its value has the form `gitlab.com/path/to/repo.git`. The feature is off while this setting is empty.
+2. If needed, set `CLONE_BRANCH_FROM`. The default is `CI_COMMIT_TAG,RELEASE_REVISION`: a tag pipeline clones its tag, another pipeline clones the branch in its pipeline variable `RELEASE_REVISION`.
+3. If needed, set `CLONE_JOB`, a case-insensitive regular expression on job names, for example `^(deploy|release)$`. The default is `deploy`: any job with the word deploy in its name, such as `deploy-prod` or `k8s:deploy`. The page takes the matching job that started last, so a later job such as `post-deploy-check` gives a later clone time. Anchor the expression, for example `^deploy$`, to avoid that. If you set it empty (`CLONE_JOB=`), the page matches no job: every pipeline of a project with the variable gets a line, and the clone time is the start of the pipeline. A push between the pipeline start and the real clone then gives a wrong commit.
+
+The page reads the variable from the project, else from the nearest parent group. The commit is the head of the branch at the start of the clone job, from the push events of the cloned project. If no push event is found, the page takes the last commit by date and says so in the tooltip. A push event within 10 seconds after the clone start can be a push that the clone already took; the tooltip says so. A node then shows a line `↳ <repo> · <branch> @ <commit>` with the status of the commit's pipeline. A violet "git clone" arrow goes from this line to that pipeline, drawn like a triggered pipeline. A "⚠" at the end of the line means that the branch has newer commits ("changed after deploy" in its tooltip).
+
+GitLab shows CI/CD variables only to Maintainers and Owners. The page skips a project or group that the token cannot read and looks at the next parent group. If no readable scope has the variable, the node shows no line. The page reads only the variable named in the setting, at most 20 scopes per refresh, and keeps each result for 1 hour.
+
 ## Limits
 
 GitLab links two pipelines only when the trigger uses the `trigger:` keyword or the API with `CI_JOB_TOKEN`.

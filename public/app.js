@@ -8,6 +8,9 @@ const sortMode = () => (SORT_MODES.includes(localStorage.getItem('sortMode')) ? 
 
 const DEFAULT_INTERVAL_SEC = 30;
 const SVG_NS = 'http://www.w3.org/2000/svg';
+// Arrow colors: blue for a trigger, violet for a pipeline found through git clone.
+const TRIGGER_COLOR = '#0969da';
+const CLONE_COLOR = '#8250df';
 
 const $ = (id) => document.getElementById(id);
 
@@ -136,14 +139,21 @@ setInterval(() => {
 }, 1000);
 
 function renderPipelineNode(node, watchId) {
+  // A pipeline found through git clone shows what the clone took: the ref and the commit, which
+  // can differ from the ref its own pipeline ran on (main for the same commit, for example).
+  const c = node.cloned;
   const head = el('div', { class: 'node-head' },
     refreshButton(watchId, 'node-refresh', ''),
     // Nodes show the project name; the full path is in the tooltip.
     el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener', title: node.project },
       iconEl(node.status), ` ${node.project.split('/').pop()}`),
+    c ? changedBadge(c) : null,
     // The commit SHA moved to the tooltip to make room for the duration.
-    el('span', { class: 'meta', title: `commit ${node.sha}` },
-      `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
+    c
+      ? el('span', { class: 'meta', title: `${cloneTitle(c)}\npipeline #${pipelineNumber(node)} ran on ${node.ref}` },
+        `#${pipelineNumber(node)} · ${c.branch} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`)
+      : el('span', { class: 'meta', title: `commit ${node.sha}` },
+        `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
   const body = node.stages.flatMap((stage) => [
     el('div', { class: 'stage' }, stage.name),
     ...stage.jobs.map((job) => el(job.webUrl ? 'a' : 'span', {
@@ -152,7 +162,42 @@ function renderPipelineNode(node, watchId) {
     }, el('span', { class: 'job-name' }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`),
     job.isTrigger ? null : durationEl(job, 'job-time'))),
   ]);
-  return [head, ...body];
+  return [head, ...(node.uses ?? []).map((dep, i) => renderUses(dep, node.children.some((ch) => ch.viaClone && ch.useIndex === i))), ...body];
+}
+
+// A repository that the clone job of this pipeline cloned: `↳ conf · v2 @ c0ffee00`.
+// "changed after deploy": a short mark, a long badge leaves no room in a 200 px node.
+const changedBadge = (dep) => (dep.changedAfter
+  ? el('span', { class: 'badge', title: 'changed after deploy: the branch has newer commits' }, '⚠') : null);
+
+// The tooltip of a clone: what git clone took and how sure the page is about it.
+function cloneTitle(dep) {
+  const time = (iso) => new Date(iso).toLocaleString('en-GB');
+  return [`clones ${dep.project} ${dep.refType === 'tag' ? 'tag' : 'branch'} ${dep.branch}`, `commit ${dep.sha}`,
+    dep.pushedAt ? `pushed ${time(dep.pushedAt)}` : null,
+    dep.nearPushAt ? `a push at ${time(dep.nearPushAt)} came within 10 s of the clone start: the clone may have the newer commit` : null,
+    // Without a push event the commit is the last one by date: a rebase can make it wrong.
+    dep.exact || dep.nearPushAt ? null : `picked by commit date${dep.committedAt ? ` (${time(dep.committedAt)})` : ''}: no push event found`,
+    // A failed check must not read as "no pipeline" or as "the branch did not move".
+    dep.checkError ? `could not check the commit pipeline and the branch head: ${dep.checkError}` : null,
+    dep.changedAfter ? 'the branch has newer commits' : null].filter(Boolean).join('\n');
+}
+
+// withNode: the cloned pipeline is drawn as a node, which shows the ref, the commit and ⚠, so the
+// line keeps only the repo where the arrow starts. Without a node the line shows all of it.
+function renderUses(dep, withNode = false) {
+  const repo = dep.project ? dep.project.split('/').pop() : null;
+  if (dep.problem) {
+    // The problem goes first: a narrow node cuts the end of the line.
+    const title = [dep.problem, dep.project ? `clones ${dep.project}` : null, dep.branch ? `branch ${dep.branch}` : null].filter(Boolean).join('\n');
+    return el('span', { class: 'uses problem', title }, `↳ ${[dep.problem, repo, dep.branch].filter(Boolean).join(' · ')}`);
+  }
+  const pipelineLine = dep.checkError ? null : (dep.pipeline ? `pipeline of the commit: ${dep.pipeline.status}` : 'the commit has no pipeline');
+  const title = [cloneTitle(dep), pipelineLine].filter(Boolean).join('\n');
+  return el(dep.commitUrl ? 'a' : 'span', { class: 'uses', href: dep.commitUrl, target: '_blank', rel: 'noopener', title },
+    dep.pipeline ? iconEl(dep.pipeline.status) : null,
+    el('span', { class: 'uses-text' }, withNode ? `↳ ${repo}` : `↳ ${repo} · ${dep.branch} @ ${dep.sha.slice(0, 8)}`),
+    withNode ? null : changedBadge(dep));
 }
 
 const STUB_TEXT = {
@@ -179,8 +224,9 @@ function renderGraph(root, watchId) {
   svg.setAttribute('height', layout.height);
   const defs = document.createElementNS(SVG_NS, 'defs');
   // userSpaceOnUse keeps the head at 9 px; with the default units it grows with the stroke width.
-  defs.innerHTML = '<marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" refX="9" refY="4.5" orient="auto">'
-    + '<path d="M0,0 L9,4.5 L0,9 z" fill="#0969da"/></marker>';
+  const marker = (id, color) => `<marker id="${id}" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" refX="9" refY="4.5" orient="auto">`
+    + `<path d="M0,0 L9,4.5 L0,9 z" fill="${color}"/></marker>`;
+  defs.innerHTML = marker('arrow', TRIGGER_COLOR) + marker('arrow-clone', CLONE_COLOR);
   svg.append(defs);
   for (const e of layout.edges) {
     // An S curve that ends in a short straight piece, so the head lies along a horizontal line.
@@ -189,19 +235,25 @@ function renderGraph(root, watchId) {
     const mid = (e.x1 + bendEnd) / 2;
     const path = document.createElementNS(SVG_NS, 'path');
     path.setAttribute('d', `M${e.x1},${e.y1} C${mid},${e.y1} ${mid},${e.y2} ${bendEnd},${e.y2} L${e.x2 - 1},${e.y2}`);
-    path.setAttribute('stroke', '#0969da');
+    // A git clone arrow is violet and solid: dashed lines belong to stubs.
+    path.setAttribute('stroke', e.clone ? CLONE_COLOR : TRIGGER_COLOR);
     path.setAttribute('stroke-width', '2');
     path.setAttribute('fill', 'none');
-    path.setAttribute('marker-end', 'url(#arrow)');
+    path.setAttribute('marker-end', e.clone ? 'url(#arrow-clone)' : 'url(#arrow)');
+    if (e.clone) path.setAttribute('class', 'clone-edge');
     if (e.dashed) path.setAttribute('stroke-dasharray', '4 3');
     svg.append(path);
   }
   inner.append(svg);
+  // The label sits on the start of each clone arrow.
+  for (const e of layout.edges) {
+    if (e.clone) inner.append(el('span', { class: 'clone-label', style: { left: `${e.x1 + 6}px`, top: `${e.y1 - 16}px` } }, 'git clone'));
+  }
 
   for (const b of layout.boxes) {
     const isPipeline = b.node.kind === 'pipeline';
     inner.append(el('div', {
-      class: isPipeline ? 'node' : 'node stub',
+      class: isPipeline ? `node${b.node.viaClone ? ' clone-target' : ''}` : 'node stub',
       style: { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` },
     }, isPipeline ? renderPipelineNode(b.node, watchId) : renderStubNode(b.node)));
   }

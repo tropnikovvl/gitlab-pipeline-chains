@@ -1,0 +1,29 @@
+{
+  "description": "A deploy job clones another repository with git clone. GitLab does not link the pipelines; the viewer shows the cloned branch and commit (clone dependencies).",
+  "subgroup": "pipeline-chains-clones",
+  "projects": ["configs", "deployer"],
+  "branches": {
+    "configs": ["release-1"],
+    "deployer": ["feature/no-revision", "feature/manual-deploy", "feature/missing-branch"]
+  },
+  "tags": {
+    "configs": ["v1.0.0"],
+    "deployer": ["v1.0.0"]
+  },
+  "groupVariables": {
+    "ORIGIN_CLONE_URL": "gitlab.com/__GROUP__/configs.git"
+  },
+  "jobTokenAllowlist": [{ "target": "configs", "caller": "deployer" }],
+  "pipelineVariables": ["deployer"],
+  "runs": [
+    { "project": "configs", "ref": "main" },
+    { "project": "configs", "ref": "release-1" },
+    { "project": "configs", "ref": "v1.0.0" },
+    { "project": "deployer", "ref": "v1.0.0" },
+    { "project": "deployer", "ref": "main", "variables": { "RELEASE_REVISION": "release-1" } },
+    { "project": "deployer", "ref": "feature/no-revision" },
+    { "project": "deployer", "ref": "feature/manual-deploy", "variables": { "RELEASE_REVISION": "main" } },
+    { "project": "deployer", "ref": "feature/missing-branch", "variables": { "RELEASE_REVISION": "no-such-branch" } },
+    { "bump": "configs", "ref": "release-1", "after": { "project": "deployer", "ref": "main" } }
+  ]
+}

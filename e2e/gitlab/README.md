@@ -30,6 +30,20 @@ Branches and tags across repositories. `run` starts `gateway` three times, once 
 
 The project `service` has six branches with different results, for the "all active branches" mode: `main` and `feature/ok` succeed, `feature/broken` fails, `feature/slow` runs for about 3 minutes, `feature/manual` waits for a manual job, and `hotfix/cancel` is canceled right after the start.
 
+### clones: `tropnikovvl-group/pipeline-chains-clones`
+
+A deploy job clones another repository with `git clone`, so GitLab does not link the pipelines. The viewer shows it only with `CLONE_URL_VARIABLE=ORIGIN_CLONE_URL` in `.env`. Setup creates the group variable `ORIGIN_CLONE_URL` = `gitlab.com/<group>/configs.git`, allows the job token of `deployer` in `configs`, and allows pipeline variables in `deployer`.
+
+| Run of `deployer` | What the deploy node shows |
+|---|---|
+| tag `v1.0.0` | `↳ configs · v1.0.0 @ <commit>`: the branch is the tag. |
+| `main` with `RELEASE_REVISION=release-1` | `↳ configs · release-1 @ <commit>` and "⚠": after this pipeline, `run` commits `bump.txt` to `configs` `release-1`. |
+| `feature/no-revision` | "branch unknown": no tag and no `RELEASE_REVISION`. The job clones the default branch. |
+| `feature/manual-deploy` | "not cloned yet": the deploy job is manual. |
+| `feature/missing-branch` with `RELEASE_REVISION=no-such-branch` | "branch not found": `git clone` fails. |
+
+`run` first starts the `configs` pipelines, so the cloned commit has a pipeline status. Watch `deployer` with "latest tag" and "all active branches" to see all five cases.
+
 ## Use
 
 You need `glab` logged in to gitlab.com with access to `tropnikovvl-group`. The GitLab account must pass identity verification, or GitLab refuses to run CI jobs.

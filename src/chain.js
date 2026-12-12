@@ -11,8 +11,11 @@ export const ACTIVE_STATUSES = new Set(['created', 'waiting_for_resource', 'prep
 export const PROBE_BATCH = 25;
 export const DETAIL_BATCH = 4;
 
+// A finished chain is reused without a probe for this long. Clone deps check branch heads as often.
+export const FINISHED_RECHECK_MS = 300_000;
+
 const pipelineFields = (jobsArgs) => `
-      id iid status ref sha createdAt updatedAt startedAt finishedAt path source
+      id iid status ref refPath sha createdAt updatedAt startedAt finishedAt path source
       project { fullPath }
       upstream { iid project { fullPath } }
       stages { nodes { name } }
@@ -94,6 +97,8 @@ export function normalizePipeline(raw, baseUrl) {
       iid: String(raw.iid),
       project: raw.project.fullPath,
       ref: raw.ref,
+      // GraphQL has no `tag` field on Pipeline. refPath is `refs/tags/<name>` for a tag pipeline.
+      tag: String(raw.refPath ?? '').startsWith('refs/tags/'),
       sha: raw.sha,
       status: lower(raw.status),
       createdAt: raw.createdAt,
@@ -238,6 +243,8 @@ export function createPipelineSource({ client, cache = null, force = false }) {
 export function chainRefs(root) {
   const out = [];
   const walk = (n) => {
+    // A clone child loads on its own in the deps stage; it is not part of the trigger chain.
+    if (n.viaClone) return;
     if (n.kind === 'pipeline') out.push({ project: n.project, iid: n.iid });
     n.children?.forEach(walk);
   };
@@ -306,4 +313,21 @@ export async function buildChain(client, start, baseUrl, source = createPipeline
     root = stub('upstream-hidden', 'Upstream pipeline is hidden from the token', 'unknown', [root]);
   }
   return { root, viaTriggerToken };
+}
+
+// Puts the pipelines that a node's clone jobs cloned in front of its children, in place of the
+// last ones. clones: [{ node, useIndex }], useIndex is the index of the dep in node.uses.
+// They go first because the uses rows sit above the jobs, so the arrows do not cross.
+// The trigger jobs keep pointing at their children: their childIndex moves with them.
+export function setCloneChildren(node, clones) {
+  const before = node.children.filter((c) => c.viaClone).length;
+  const shift = clones.length - before;
+  node.children = [
+    ...clones.map(({ node: child, useIndex }) => Object.assign(child, { viaClone: true, useIndex })),
+    ...node.children.filter((c) => !c.viaClone),
+  ];
+  if (shift === 0) return;
+  for (const stage of node.stages ?? []) {
+    for (const job of stage.jobs) if (job.childIndex !== null && job.childIndex !== undefined) job.childIndex += shift;
+  }
 }
