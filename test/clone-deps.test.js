@@ -32,7 +32,8 @@ const commit = (sha) => ({ id: sha, committed_date: '2026-12-11T09:30:00Z', web_
 // events: project -> [push events]; commits: `${project}#${ref_name}` -> [commit] (the fallback by date)
 // pipelineVars: pipeline id -> [{ key, value }]; heads: `${project}#${branch}` -> sha (branches only)
 // shaPipelines: sha -> { iid, status }; failRest(path) / failGraphql(name): an Error to throw, or null
-function fakeClient({ events = {}, commits = {}, pipelineVars = {}, heads = {}, shaPipelines = {}, failRest = () => null, failGraphql = () => null } = {}) {
+// tags: `${project}#${name}` -> { target, commit: { id } } (an annotated tag has a target of its own)
+function fakeClient({ events = {}, commits = {}, tags = {}, pipelineVars = {}, heads = {}, shaPipelines = {}, failRest = () => null, failGraphql = () => null } = {}) {
   const rest = [];
   const graphql = [];
   return {
@@ -50,6 +51,12 @@ function fakeClient({ events = {}, commits = {}, pipelineVars = {}, heads = {}, 
         const list = commits[`${decodeURIComponent(m[1])}#${query.ref_name}`];
         if (list === undefined) throw new GitlabNotFoundError();
         return list;
+      }
+      m = path.match(/^\/projects\/([^/]+)\/repository\/tags\/([^/]+)$/);
+      if (m) {
+        const tag = tags[`${decodeURIComponent(m[1])}#${decodeURIComponent(m[2])}`];
+        if (!tag) throw new GitlabNotFoundError();
+        return tag;
       }
       m = path.match(/^\/projects\/([^/]+)\/pipelines\/(\d+)\/variables$/);
       if (m) return pipelineVars[m[2]] ?? [];
@@ -330,7 +337,8 @@ test('a deploy job that has not run on a branch pipeline costs no call', async (
 });
 
 test('REST reads stop at the budget of a refresh: the rest show commit pending until the next one', async () => {
-  const events = { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1', 'aaaa0000', { type: 'tag' }), push('2026-12-11T09:00:00Z', 'v2', 'bbbb0000', { type: 'tag' })] };
+  // Branch events: one REST call per node (a tag also needs the tag and a branch check).
+  const events = { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1', 'aaaa0000'), push('2026-12-11T09:00:00Z', 'v2', 'bbbb0000')] };
   const client = fakeClient({ events });
   const { deps } = make(client);
   const a = deployNode({ ref: 'v1' });
@@ -425,4 +433,56 @@ test('a push event within 10 s after the clone start makes the commit not exact'
   assert.equal(node.uses[0].sha, 'old00000');
   assert.equal(node.uses[0].exact, false);
   assert.equal(node.uses[0].nearPushAt, '2026-12-11T10:00:04Z');
+});
+
+test('an annotated tag: the push event has the tag object, the commit comes from the tag', async () => {
+  const client = fakeClient({
+    events: { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1.4.0', 'tagobj00', { type: 'tag', action: 'created' })] },
+    tags: { 'top/conf#v1.4.0': { target: 'tagobj00', commit: { id: 'commit00' } } },
+  });
+  const node = deployNode();
+  await make(client).deps.attach(node);
+  assert.equal(node.uses[0].sha, 'commit00');
+  assert.equal(node.uses[0].commitUrl, `${BASE}/top/conf/-/commit/commit00`);
+});
+
+test('a tag event without a branch event in the window still checks the branch first', async () => {
+  // git clone -b takes a branch before a tag of the same name, even an old branch.
+  const client = fakeClient({
+    events: { 'top/conf': [push('2026-12-11T09:00:00Z', 'release-1', 'tag00000', { type: 'tag', action: 'created' })] },
+    commits: { 'top/conf#refs/heads/release-1': [commit('branch00')] },
+  });
+  const node = deployNode({ ref: 'release-1' });
+  await make(client).deps.attach(node);
+  assert.equal(node.uses[0].sha, 'branch00');
+  assert.equal(node.uses[0].refType, 'branch');
+  assert.equal(node.uses[0].exact, false);
+});
+
+test('a commit read in the first seconds after the clone start is read again later', async () => {
+  // GitLab writes the push event a few seconds late: a read this early can miss it.
+  let t = Date.parse(STARTED) + 3_000;
+  const client = fakeClient({ events: { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1.4.0', 'aaaa0000', { type: 'tag' })] } });
+  const deps = createCloneDeps({ client, variables: resolver(), clone, gitlabUrl: BASE, now: () => t });
+  await deps.attach(deployNode());
+  t += 60_000;
+  await deps.attach(deployNode());
+  assert.equal(restTo(client, '/events').length, 2);
+  t += 60_000;
+  await deps.attach(deployNode());
+  assert.equal(restTo(client, '/events').length, 2);
+});
+
+test('sweep drops the cache entries that were not used for 30 min', async () => {
+  const client = fakeClient({ events: { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1.4.0', 'aaaa0000', { type: 'tag' })] } });
+  const { deps, advance } = make(client);
+  await deps.attach(deployNode());
+  advance(10 * 60_000);
+  deps.sweep();
+  await deps.attach(deployNode());
+  assert.equal(restTo(client, '/events').length, 1);
+  advance(31 * 60_000);
+  deps.sweep();
+  await deps.attach(deployNode());
+  assert.equal(restTo(client, '/events').length, 2);
 });

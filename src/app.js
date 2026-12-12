@@ -386,13 +386,14 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     } catch (e) {
       pause(e);
     }
-    await attachCloneNodes(roots, source, offline || now() < blockedUntil, pause);
+    await attachCloneNodes(roots, source, { force, offline: offline || now() < blockedUntil }, pause);
   }
 
   // The pipeline of each cloned commit becomes a child of the deploy node, drawn with a clone arrow.
   // It loads through the shared source, like a triggered pipeline, but its own triggers are not
-  // followed. Offline, only a pipeline already in the cache is drawn.
-  async function attachCloneNodes(roots, source, offline, pause) {
+  // followed. Offline, only a pipeline already in the cache is drawn. A finished one is taken from
+  // the cache without a probe for FINISHED_RECHECK_MS, like a reused finished chain.
+  async function attachCloneNodes(roots, source, { force, offline }, pause) {
     const nodes = [];
     const walk = (n) => {
       if (!n || n.viaClone) return;
@@ -405,9 +406,17 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       await Promise.all((node.uses ?? []).map(async (dep, useIndex) => {
         if (!dep.project || !dep.pipeline) return;
         const ref = { project: dep.project, iid: String(dep.pipeline.iid) };
+        const key = `${ref.project}#${ref.iid}`;
+        const hit = pipelineCache.get(key);
+        const fresh = hit && !ACTIVE_STATUSES.has(String(hit.raw.status).toLowerCase())
+          && now() - (cloneChecks.get(key) ?? -Infinity) < FINISHED_RECHECK_MS;
         let raw = null;
         try {
-          raw = offline ? pipelineCache.get(`${ref.project}#${ref.iid}`)?.raw : await source.get(ref);
+          if (offline || (fresh && !force)) raw = hit?.raw ?? null;
+          else {
+            raw = await source.get(ref);
+            cloneChecks.set(key, now());
+          }
         } catch (e) {
           pause(e);
         }
@@ -420,6 +429,9 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
 
   // Read budgets of one request: variable scopes and REST calls of the deps stage.
   const newBudgets = (reads) => ({ variables: variables?.budget(reads) ?? null, reads: { left: reads } });
+
+  // project#iid of a clone child -> when it was last checked against GitLab.
+  const cloneChecks = new Map();
 
   const newSource = (force = false) => createPipelineSource({ client, cache: pipelineCache, force });
 
@@ -452,6 +464,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       const byId = new Map(built.map((e) => [e.watch.id, e]));
       entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
       pipelineCache.sweep();
+      cloneDeps?.sweep();
+      for (const [key, at] of cloneChecks) if (now() - at > FINISHED_RECHECK_MS) cloneChecks.delete(key);
       // Lanes that are gone (removed, hidden, a branch without recent pipelines) drop their state.
       // An older refresh has an older lane list, so only the newest one prunes.
       if (gen !== generation) return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };

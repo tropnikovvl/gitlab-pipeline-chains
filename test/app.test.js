@@ -987,3 +987,17 @@ test('the pipeline of the cloned commit becomes a clone child of the deploy node
   assert.deepEqual(deploy.children.map((c) => [c.project, c.iid, c.viaClone, c.useIndex]), [['top/conf', '9', true, 0]]);
   assert.deepEqual(deploy.children[0].stages.map((st) => st.name), ['validate']);
 });
+
+test('a finished clone child of a reused chain costs no query for 5 min', async (t) => {
+  const projects = ['top/app'];
+  const conf = pipeline({ project: 'top/conf', iid: 9, ref: 'v2', stages: ['validate'], jobs: [job('validate', 'validate', 'SUCCESS')] });
+  const s = await start({
+    watches: deployWatches(projects), pipelines: [...deployPipelines(projects), conf], rest: deployRest(projects), clone: CLONE,
+    heads: () => 'c0ffee00c0ffee00', shaPipeline: () => ({ iid: 9, status: 'SUCCESS' }), options: { cacheMs: 0 },
+  });
+  t.after(s.close);
+  await getChains(s);
+  const second = await getChains(s);
+  assert.equal(second.entries[0].chain.children[0].project, 'top/conf');
+  assert.equal(second.stats.gitlabRequests, 1, 'only the start lookup');
+});

@@ -70,11 +70,18 @@ function refAt(events, name, at) {
   for (const type of ['branch', 'tag']) {
     const last = before.find((e) => e.push_data.ref_type === type);
     if (last?.push_data.commit_to) {
-      return { sha: last.push_data.commit_to, refType: type, pushedAt: last.created_at, exact: !nearPushAt, nearPushAt };
+      // branchUnseen: no branch event in the window, but an older branch can still exist and win.
+      const branchUnseen = type === 'tag' && !mine.some((e) => e.push_data.ref_type === 'branch');
+      return { sha: last.push_data.commit_to, refType: type, pushedAt: last.created_at, exact: !nearPushAt, nearPushAt, branchUnseen };
     }
   }
   return undefined;
 }
+
+// Entries of the clone dep caches that were not used for this long are dropped by sweep().
+export const CACHE_IDLE_MS = 30 * 60_000;
+// A commit read this soon after the clone start is read again: its push event may come later.
+const EARLY_READ_MS = NEAR_PUSH_MS + 30_000;
 
 const KEEP = Symbol('keep the last uses');
 
@@ -92,11 +99,18 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   // Keeps the promise, so lanes that show the same pipeline share one call. A result is kept for
   // the process. A failure is kept for a while, so a broken project does not cost calls on every
   // refresh: a 403 for DENIED_TTL_MS, others for FINISHED_RECHECK_MS. A 429 or a 401 is not kept.
-  function memo(map, key, load) {
+  // keepUntil(result): when a result stops being valid; null keeps it.
+  function memo(map, key, load, keepUntil = () => null) {
     const hit = map.get(key);
-    if (hit && (hit.expires === null || now() < hit.expires)) return hit.promise;
-    const entry = { promise: null, expires: null };
-    entry.promise = load().catch((e) => {
+    if (hit && (hit.expires === null || now() < hit.expires)) {
+      hit.usedAt = now();
+      return hit.promise;
+    }
+    const entry = { promise: null, expires: null, usedAt: now() };
+    entry.promise = load().then((result) => {
+      entry.expires = keepUntil(result);
+      return result;
+    }, (e) => {
       if (fatal(e) || e instanceof BudgetSpent) map.delete(key);
       else entry.expires = now() + (e.status === 403 ? DENIED_TTL_MS : FINISHED_RECHECK_MS);
       throw e;
@@ -147,13 +161,36 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   }
 
   // { sha, refType, pushedAt, committedAt, exact } | null (no such branch or tag at that time).
+  // The commit of a tag push: an annotated tag has a tag object of its own, and the push event
+  // carries that object. The tag gives the commit when its target is that object.
+  async function tagCommit(project, name, sha, budget) {
+    spend(budget);
+    try {
+      const tag = await client.rest(`/projects/${projectId(project)}/repository/tags/${encodeURIComponent(name)}`);
+      return tag?.target === sha && tag.commit?.id ? tag.commit.id : sha;
+    } catch (e) {
+      if (e instanceof GitlabNotFoundError) return sha;
+      throw e;
+    }
+  }
+
   function commitAt(project, branch, startedAt, budget) {
+    // A result read in the first seconds after the clone start is read again on the next refresh.
+    const keepUntil = () => (now() < Date.parse(startedAt) + EARLY_READ_MS ? now() : null);
     return memo(commits, `${project}#${branch}#${startedAt}`, async () => {
       spend(budget);
       try {
         const events = await client.rest(`/projects/${projectId(project)}/events`, { action: 'pushed', before: dayAfter(startedAt), per_page: 100 });
-        const found = refAt(Array.isArray(events) ? events : [], branch, startedAt);
-        if (found) return { ...found, committedAt: null };
+        const { branchUnseen, ...found } = refAt(Array.isArray(events) ? events : [], branch, startedAt) ?? {};
+        if (found.sha) {
+          if (branchUnseen) {
+            // git clone -b takes a branch before a tag: an older branch is outside the 100 events.
+            const onBranch = await lastCommit(project, { ref_name: `refs/heads/${branch}`, until: startedAt }, budget);
+            if (onBranch) return { sha: onBranch.id, refType: 'branch', pushedAt: null, nearPushAt: null, committedAt: onBranch.committed_date ?? null, exact: false };
+          }
+          const sha = found.refType === 'tag' ? await tagCommit(project, branch, found.sha, budget) : found.sha;
+          return { ...found, sha, committedAt: null };
+        }
         // No push event in the newest 100: the last commit by date, the branch first, like git clone -b.
         const onBranch = await lastCommit(project, { ref_name: `refs/heads/${branch}`, until: startedAt }, budget);
         if (onBranch) return { sha: onBranch.id, refType: 'branch', pushedAt: null, nearPushAt: null, committedAt: onBranch.committed_date ?? null, exact: false };
@@ -161,11 +198,11 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
         if (onTag) return { sha: onTag.id, refType: 'tag', pushedAt: null, nearPushAt: null, committedAt: onTag.committed_date ?? null, exact: false };
         return null;
       } catch (e) {
-        if (e instanceof BudgetSpent) throw e;
+        if (e instanceof BudgetSpent || fatal(e)) throw e;
         if (e instanceof GitlabNotFoundError) throw new GitlabNotFoundError(`${project} is not found or not visible to the token`);
         throw denied(e, `no access to ${project}`);
       }
-    });
+    }, keepUntil);
   }
 
   // The first part of a dep: everything that needs per-node REST calls.
@@ -208,6 +245,7 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
     for (const d of withSha) {
       const hk = `${d.project}#${d.branch}`;
       const h = heads.get(hk);
+      if (h) h.usedAt = now();
       if (offline) continue;
       if (d.refType === 'branch' && (force || !h || now() - h.at >= FINISHED_RECHECK_MS)) {
         headItems.set(hk, { key: hk, project: d.project, branch: d.branch });
@@ -216,6 +254,7 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
       // A running pipeline is read on every refresh. "No pipeline" is asked again after
       // FINISHED_RECHECK_MS, because the pipeline of the commit can start later.
       const p = shaPipelines.get(sk);
+      if (p) p.usedAt = now();
       const stale = p && (p.value ? ACTIVE_STATUSES.has(p.value.status) : now() - p.at >= FINISHED_RECHECK_MS);
       if (force || !p || stale) shaItems.set(sk, { key: sk, project: d.project, sha: d.sha, ref: d.branch });
     }
@@ -226,8 +265,8 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
     const failed = new Map(); // key -> error message of a lookup that failed this time
     let thrown = null;
     for (const [results, store] of [
-      [headResults, (k, v) => heads.set(k, { at: now(), head: v })],
-      [shaResults, (k, v) => shaPipelines.set(k, { at: now(), value: v ? { iid: v.iid, status: v.status, webUrl: v.webPath ? gitlabUrl + v.webPath : null } : null })],
+      [headResults, (k, v) => heads.set(k, { at: now(), usedAt: now(), head: v })],
+      [shaResults, (k, v) => shaPipelines.set(k, { at: now(), usedAt: now(), value: v ? { iid: v.iid, status: v.status, webUrl: v.webPath ? gitlabUrl + v.webPath : null } : null })],
     ]) {
       for (const [k, v] of results) {
         if (v?.error) {
@@ -251,6 +290,15 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
   }
 
   return {
+    // Drops cache entries not used for CACHE_IDLE_MS, so a long-running server does not keep
+    // every deploy pipeline it ever saw. The server calls it after each full refresh.
+    sweep() {
+      const cutoff = now() - CACHE_IDLE_MS;
+      for (const map of [pipelineVars, commits, shaPipelines, heads]) {
+        for (const [key, entry] of map) if ((entry.usedAt ?? 0) < cutoff) map.delete(key);
+      }
+    },
+
     // Sets node.uses on every pipeline node of one chain tree or of an array of trees.
     // A 429 or a 401 is thrown after the other nodes got their deps. A node whose own
     // resolution hit it keeps its last uses.
