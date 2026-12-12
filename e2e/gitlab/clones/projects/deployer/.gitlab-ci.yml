@@ -1,0 +1,24 @@
+# Clones configs with git clone, like a deploy job that pulls its settings inside a container.
+# ORIGIN_CLONE_URL is a group variable. The branch is the pipeline tag, else RELEASE_REVISION.
+stages: [build, deploy]
+
+build:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+  stage: build
+  script: [echo "build $CI_COMMIT_REF_NAME"]
+
+deploy:
+  image: { name: alpine/git:latest, entrypoint: [""] }
+  tags: [saas-linux-small-amd64]
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "feature/manual-deploy"
+      when: manual
+    - when: on_success
+  script:
+    - BRANCH="${CI_COMMIT_TAG:-$RELEASE_REVISION}"
+    - echo "clone $ORIGIN_CLONE_URL branch ${BRANCH:-<default>}"
+    - git clone ${BRANCH:+-b "$BRANCH"} "https://gitlab-ci-token:${CI_JOB_TOKEN}@${ORIGIN_CLONE_URL}" conf
+    - git -C conf log -1 --format='cloned %H %s'
+    - cat conf/settings.env

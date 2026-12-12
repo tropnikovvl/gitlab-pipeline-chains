@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   layoutChain, summarizeChain, nodeHeight, pipelineNumber,
-  NODE_WIDTH, COLUMN_GAP, ROW_GAP, HEADER_H, STAGE_H, JOB_H, STUB_H,
+  NODE_WIDTH, COLUMN_GAP, ROW_GAP, HEADER_H, STAGE_H, JOB_H, STUB_H, USES_H,
 } from '../public/layout.js';
 
 const j = (name, childIndex = null) => ({ name, status: 'success', webUrl: '', isTrigger: childIndex !== null, childIndex });
@@ -229,4 +229,46 @@ test('entrySortKey of an active-branches project without lanes uses the project 
   const ref = { type: 'active-branches', days: 7 };
   const placeholder = { placeholder: true, watch: { id: 'w1 ', project: 'g/sub/App', ref, parent: { id: 'w1', project: 'g/sub/App', ref } } };
   assert.equal(entrySortKey(placeholder).name, 'app');
+});
+
+const uses = (project, branch) => ({ project, branch, sha: 'abcdef0123', committedAt: null, commitUrl: null, pipeline: null, changedAfter: false, problem: null });
+
+test('nodeHeight grows by USES_H per uses entry, and trigger edges move down with it', () => {
+  assert.equal(USES_H, 18);
+  const root = chain();
+  // Only the edges that leave the root move: its children keep their place.
+  const rootEdges = (l) => l.edges.filter((e) => e.x1 === NODE_WIDTH).map((e) => e.y1);
+  const before = rootEdges(layoutChain(root));
+  root.uses = [uses('path/to/conf', 'v1')];
+  assert.equal(nodeHeight(root), HEADER_H + USES_H + 2 * STAGE_H + 3 * JOB_H + 8);
+  assert.deepEqual(rootEdges(layoutChain(root)), before.map((y) => y + USES_H));
+});
+
+test('search matches the cloned repository and branch of a node', async () => {
+  const { matchesSearch } = await import('../public/layout.js');
+  const root = chain();
+  root.children[0].uses = [uses('path/to/conf', 'release-7')];
+  const entry = { watch: { project: 'group/backend', ref: { type: 'branch', name: 'main' } }, chain: root, error: null };
+  assert.equal(matchesSearch(entry, 'conf'), true);
+  assert.equal(matchesSearch(entry, 'release-7'), true);
+  assert.equal(matchesSearch(entry, 'nothing-like-this'), false);
+});
+
+test('a clone child is drawn from its uses row with a clone edge, triggers keep their rows', () => {
+  const root = chain();
+  root.uses = [uses('group/conf', 'v1')];
+  const conf = { ...p('group/conf', 9, 'failed', [{ name: 'validate', jobs: [j('validate')] }]), viaClone: true, useIndex: 0 };
+  root.children.unshift(conf);
+  for (const s of root.stages) for (const job of s.jobs) if (job.childIndex !== null) job.childIndex += 1;
+  const l = layoutChain(root);
+  const confBox = boxOf(l, 'group/conf');
+  const cloneEdge = l.edges.find((e) => e.x2 === confBox.x && e.y2 === confBox.y + HEADER_H / 2);
+  assert.equal(cloneEdge.clone, true);
+  assert.equal(cloneEdge.y1, HEADER_H + USES_H / 2);
+  const docs = boxOf(l, 'group/docs');
+  const docsEdge = l.edges.find((e) => e.x2 === docs.x && e.y2 === docs.y + HEADER_H / 2);
+  assert.equal(docsEdge.clone, false);
+  assert.equal(docsEdge.y1, HEADER_H + USES_H + 2 * STAGE_H + 2 * JOB_H + JOB_H / 2);
+  // The cloned pipeline does not count in the lane summary: its failure is not the deploy's.
+  assert.deepEqual([summarizeChain(root).pipelines, summarizeChain(root).failed], [3, 1]);
 });

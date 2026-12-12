@@ -2,7 +2,8 @@
 // Creates and runs GitLab test projects for UI tests of the pipeline chains viewer.
 // Uses `glab api`, so the glab login is the only credential. No local git commands.
 //
-//   node e2e/gitlab/setup.mjs setup <suite>   create the subgroup, projects, CI files, branches, tags, trigger tokens
+//   node e2e/gitlab/setup.mjs setup <suite>   create the subgroup, projects, CI files, branches, tags, trigger tokens,
+//                                              group variables, job token allowlists
 //   node e2e/gitlab/setup.mjs run <suite> [project]   start the pipelines in the suite's "runs", or only those of one project
 //
 // A suite is a folder next to this script: <suite>/suite.json and <suite>/projects/<project>/...
@@ -136,6 +137,31 @@ function ensureTriggerToken(target, caller, variable) {
   api('POST', `projects/${caller.id}/variables`, { key: variable, value: trigger.token, masked: true, protected: false });
 }
 
+// A visible group CI/CD variable. __GROUP__ in the value becomes the suite group path.
+function ensureGroupVariable(suite, group, key, template) {
+  const value = template.replaceAll('__GROUP__', suite.group);
+  const current = tryGet(`groups/${group.id}/variables/${enc(key)}`);
+  if (current?.value === value) return;
+  console.log(`${current ? 'update' : 'create'} group variable ${key} in ${suite.group}`);
+  if (current) api('PUT', `groups/${group.id}/variables/${enc(key)}`, { value });
+  else api('POST', `groups/${group.id}/variables`, { key, value, masked: false, protected: false });
+}
+
+// The caller's CI_JOB_TOKEN may clone the target: the target's inbound allowlist names the caller.
+function ensureJobTokenAllowed(target, caller) {
+  const allowed = api('GET', `projects/${target.id}/job_token_scope/allowlist`) ?? [];
+  if (allowed.some((p) => p.id === caller.id)) return;
+  console.log(`allow the job token of ${caller.path} in ${target.path}`);
+  api('POST', `projects/${target.id}/job_token_scope/allowlist`, { target_project_id: caller.id });
+}
+
+// New projects may refuse variables passed when a pipeline starts. Developers may pass them here.
+function allowPipelineVariables(project) {
+  if (project.ci_pipeline_variables_minimum_override_role === 'developer') return;
+  console.log(`allow pipeline variables in ${project.path}`);
+  api('PUT', `projects/${project.id}`, { ci_pipeline_variables_minimum_override_role: 'developer' });
+}
+
 function setup(suite) {
   const group = ensureGroup(suite);
   const byName = {};
@@ -151,15 +177,53 @@ function setup(suite) {
     for (const tag of suite.tags?.[name] ?? []) ensureTag(project, tag);
   }
   for (const t of suite.triggerTokens ?? []) ensureTriggerToken(byName[t.target], byName[t.caller], t.variable);
+  for (const [key, value] of Object.entries(suite.groupVariables ?? {})) ensureGroupVariable(suite, group, key, value);
+  for (const a of suite.jobTokenAllowlist ?? []) ensureJobTokenAllowed(byName[a.target], byName[a.caller]);
+  for (const name of suite.pipelineVariables ?? []) allowPipelineVariables(byName[name]);
   console.log(`setup done: https://gitlab.com/${suite.group}`);
 }
 
+const FINISHED = new Set(['success', 'failed', 'canceled', 'skipped', 'manual']);
+
+// Waits until a pipeline started by this run stops running, up to 10 minutes.
+async function waitFor(project, pipeline) {
+  for (let i = 0; i < 60; i += 1) {
+    const p = api('GET', `projects/${project.id}/pipelines/${pipeline.id}`);
+    if (FINISHED.has(p.status)) return p;
+    await sleep(10_000);
+  }
+  throw new Error(`${project.path_with_namespace} pipeline ${pipeline.id} did not finish in 10 minutes`);
+}
+
+// A run entry { bump, ref, after: { project, ref } } waits for the pipeline that this run started
+// for `after`, then commits to `bump` on `ref` with "[skip ci]". The branch then has a commit
+// newer than the one that the pipeline cloned.
+async function bump(suite, r, started) {
+  const before = started.get(`${r.after.project}#${r.after.ref}`);
+  if (before) await waitFor(before.project, before.pipeline);
+  const project = api('GET', `projects/${enc(`${suite.group}/${r.bump}`)}`);
+  api('POST', `projects/${project.id}/repository/commits`, {
+    branch: r.ref,
+    commit_message: 'chore: e2e change after deploy [skip ci]',
+    actions: [{ action: tryGet(`projects/${project.id}/repository/files/bump.txt?ref=${enc(r.ref)}`) ? 'update' : 'create', file_path: 'bump.txt', content: `${new Date().toISOString()}\n` }],
+  });
+  console.log(`${project.path_with_namespace} ${r.ref}: new commit after the deploy`);
+}
+
 async function run(suite, only) {
-  const runs = only ? suite.runs.filter((r) => r.project === only) : suite.runs;
+  const runs = only ? suite.runs.filter((r) => (r.project ?? r.bump) === only) : suite.runs;
+  const started = new Map();
   for (const [i, r] of runs.entries()) {
     if (i > 0) await sleep(RUN_GAP_MS);
+    if (r.bump) {
+      await bump(suite, r, started);
+      continue;
+    }
     const project = api('GET', `projects/${enc(`${suite.group}/${r.project}`)}`);
-    const p = api('POST', `projects/${project.id}/pipeline`, { ref: r.ref });
+    // "variables" are passed to the pipeline, like RELEASE_REVISION of a release.
+    const variables = Object.entries(r.variables ?? {}).map(([key, value]) => ({ key, value }));
+    const p = api('POST', `projects/${project.id}/pipeline`, { ref: r.ref, ...(variables.length ? { variables } : {}) });
+    started.set(`${r.project}#${r.ref}`, { project, pipeline: p });
     // "cancel": true stops the pipeline right after the start, for a canceled status.
     if (r.cancel) {
       await sleep(RUN_GAP_MS);

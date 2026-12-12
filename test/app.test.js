@@ -6,18 +6,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
 import { GitlabError, GitlabAuthError, GitlabNotFoundError } from '../src/gitlab-client.js';
-import { standardChain, fakeGraphqlClient, pipeline } from './fixtures/pipelines.js';
+import { standardChain, fakeGraphqlClient, pipeline, job } from './fixtures/pipelines.js';
 
 const PUBLIC = new URL('../public/', import.meta.url).pathname;
 
-async function start({ watches = [], rest, restPage, raw, branches, pipelines = standardChain(), rateLimit = {}, options = {} } = {}) {
+async function start({ watches = [], rest, restPage, raw, branches, heads, shaPipeline, clone, pipelines = standardChain(), rateLimit = {}, options = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'app-'));
   const watchesPath = join(dir, 'watches.json');
   if (raw !== undefined) await writeFile(watchesPath, raw);
   else await writeFile(watchesPath, JSON.stringify(watches));
   // Start pipelines come from the `rest` callback of each test, as the REST list of a ref.
   const latest = async (project, ref) => (await rest(`/projects/${encodeURIComponent(project)}/pipelines`, { ref: ref.name }))[0]?.iid ?? null;
-  const gql = fakeGraphqlClient(pipelines, { latest, branches });
+  const gql = fakeGraphqlClient(pipelines, { latest, branches, heads, shaPipeline });
   let requests = 0;
   // Like a real HTTP call, each answer comes in a later turn of the event loop.
   const count = (fn) => async (...args) => {
@@ -32,7 +32,7 @@ async function start({ watches = [], rest, restPage, raw, branches, pipelines = 
     restPage: count(async (path, query) => (restPage ? restPage(path, query) : { data: [], nextPage: null })),
     stats: () => ({ requests, remaining: null, resetAt: null, ...rateLimit }),
   };
-  const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
+  const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath, clone: clone ?? { variable: null, branchFrom: [], jobPattern: /deploy/i } };
   const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, ...options }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -785,7 +785,7 @@ test('stats give the time of each stage of a refresh in ms', async (t) => {
   const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
   t.after(s.close);
   const { stats } = await getChains(s);
-  assert.deepEqual(Object.keys(stats.ms), ['groups', 'branches', 'lookup', 'chains', 'total']);
+  assert.deepEqual(Object.keys(stats.ms), ['groups', 'branches', 'lookup', 'chains', 'deps', 'total']);
   for (const v of Object.values(stats.ms)) assert.ok(Number.isInteger(v) && v >= 0);
   assert.ok(stats.ms.total >= stats.ms.chains);
 });
@@ -842,4 +842,148 @@ test('an older refresh that ends after a newer one does not overwrite the lane s
   const [entry] = (await getChains(s)).entries;
   assert.equal(entry.stale, true);
   assert.equal(entry.chain.iid, '4813');
+});
+
+// Clone dependencies: deploy projects clone `top/conf` at the start of their deploy job.
+const CLONE = { variable: 'ORIGIN_CLONE_URL', branchFrom: ['CI_COMMIT_TAG', 'RELEASE_REVISION'], jobPattern: /deploy/i };
+const STARTED = '2026-12-11T10:00:00Z';
+
+function deployPipelines(projects) {
+  return projects.map((project, i) => pipeline({
+    project, iid: 100 + i, ref: 'v2', tag: true, stages: ['deploy'],
+    jobs: [job('deploy', 'deploy', 'SUCCESS', { startedAt: STARTED })],
+  }));
+}
+
+// REST of the deploy projects: the start pipeline, the variable on each project, the commits of top/conf.
+function deployRest(projects, paths = []) {
+  return (path, query) => {
+    paths.push(path);
+    const m = path.match(/^\/projects\/([^/]+)\/pipelines$/);
+    if (m) return [{ iid: 100 + projects.indexOf(decodeURIComponent(m[1])) }];
+    if (/\/projects\/[^/]+\/variables\/ORIGIN_CLONE_URL$/.test(path)) return { key: 'ORIGIN_CLONE_URL', value: 'gitlab.com/top/conf.git' };
+    if (path === '/projects/top%2Fconf/events') {
+      return [{ created_at: '2026-12-11T09:00:00Z', push_data: { ref: 'v2', ref_type: 'branch', commit_to: 'c0ffee00c0ffee00', action: 'pushed' } }];
+    }
+    throw new GitlabNotFoundError();
+  };
+}
+
+const deployWatches = (projects) => projects.map((project, i) => ({ id: `d${i}`, project, ref: { type: 'tag', name: 'v2' } }));
+
+test('a deploy lane gets uses on its node, and stats.ms has deps', async (t) => {
+  const projects = ['top/app'];
+  const s = await start({
+    watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects), clone: CLONE,
+    heads: () => 'newer000', shaPipeline: () => ({ iid: 9, status: 'SUCCESS' }),
+  });
+  t.after(s.close);
+  const body = await getChains(s);
+  assert.deepEqual(body.entries[0].chain.uses, [{
+    project: 'top/conf', branch: 'v2', refType: 'branch', sha: 'c0ffee00c0ffee00', exact: true,
+    pushedAt: '2026-12-11T09:00:00Z', committedAt: null,
+    commitUrl: 'https://gitlab.com/top/conf/-/commit/c0ffee00c0ffee00',
+    pipeline: { iid: '9', status: 'success', webUrl: 'https://gitlab.com/top/conf/-/pipelines/9' },
+    changedAfter: true, checkError: null, problem: null,
+  }]);
+  assert.ok(Number.isInteger(body.stats.ms.deps));
+});
+
+test('without CLONE_URL_VARIABLE no variable is read', async (t) => {
+  const projects = ['top/app'];
+  const paths = [];
+  const s = await start({ watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects, paths) });
+  t.after(s.close);
+  const body = await getChains(s);
+  assert.equal(body.entries[0].chain.uses, undefined);
+  assert.equal(paths.filter((p) => p.includes('/variables')).length, 0);
+});
+
+test('30 deploy lanes read at most 20 variables in one refresh, and the rest resolve in the next', async (t) => {
+  const projects = Array.from({ length: 30 }, (_, i) => `t${i}/app`);
+  const paths = [];
+  const s = await start({
+    watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects, paths), clone: CLONE,
+    heads: () => 'c0ffee00c0ffee00', options: { cacheMs: 0 },
+  });
+  t.after(s.close);
+  const variableReads = () => paths.filter((p) => p.includes('/variables/')).length;
+  const first = await getChains(s);
+  assert.ok(variableReads() <= 20, `${variableReads()} variable reads`);
+  const problems = first.entries.map((e) => e.chain.uses[0].problem);
+  assert.equal(problems.filter((p) => p === null).length, 20);
+  assert.equal(problems.filter((p) => p === 'variable pending').length, 10);
+  const before = variableReads();
+  const second = await getChains(s);
+  assert.ok(variableReads() - before <= 20);
+  assert.ok(second.entries.every((e) => e.chain.uses[0].problem === null && e.chain.uses[0].sha === 'c0ffee00c0ffee00'));
+});
+
+test('a lane refresh resolves a variable that waited for the read budget of the full refresh', async (t) => {
+  const projects = Array.from({ length: 21 }, (_, i) => `t${i}/app`);
+  const s = await start({
+    watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects), clone: CLONE,
+    heads: () => 'c0ffee00c0ffee00',
+  });
+  t.after(s.close);
+  const first = await getChains(s);
+  const waiting = first.entries.find((e) => e.chain.uses[0].problem === 'variable pending');
+  assert.ok(waiting, 'no lane waits for the budget');
+  const { entry } = await (await refreshOne(s, waiting.watch.id)).json();
+  assert.equal(entry.chain.uses[0].problem, null);
+  assert.equal(entry.chain.uses[0].sha, 'c0ffee00c0ffee00');
+});
+
+test('a 429 in another lane keeps the uses of a rebuilt deploy lane, from the caches', async (t) => {
+  const projects = ['top/app'];
+  let limited = false;
+  const paths = [];
+  const s = await start({
+    watches: [...deployWatches(projects), { id: 'other', project: 'other/x', ref: { type: 'latest-tag' } }],
+    pipelines: deployPipelines(projects), rest: deployRest(projects, paths), clone: CLONE, heads: () => 'c0ffee00c0ffee00',
+    restPage: (path) => {
+      if (path.startsWith('/projects/other%2Fx/events') && limited) {
+        throw Object.assign(new GitlabError('GitLab responded 429', 429), { retryAfterSec: 60 });
+      }
+      return { data: [], nextPage: null };
+    },
+    options: { cacheMs: 0 },
+  });
+  t.after(s.close);
+  await getChains(s);
+  limited = true;
+  const before = paths.length;
+  const body = await (await fetch(`${s.base}/api/chains?fresh=1`)).json();
+  assert.ok(body.rateLimitedUntil, 'the 429 started the pause');
+  const deploy = body.entries.find((e) => e.watch.id === 'd0');
+  assert.equal(deploy.chain.uses[0].sha, 'c0ffee00c0ffee00');
+  assert.equal(paths.slice(before).filter((p) => p.includes('/variables') || p.includes('/events')).length, 0);
+});
+
+test('near the rate limit the deps stage reads no new variable or commit', async (t) => {
+  const projects = ['top/app'];
+  const paths = [];
+  const s = await start({
+    watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects, paths), clone: CLONE,
+    rateLimit: { remaining: 5, resetAt: Date.now() + 60_000 },
+  });
+  t.after(s.close);
+  const body = await getChains(s);
+  assert.equal(paths.filter((p) => p.includes('/variables/') || p.includes('/events')).length, 0);
+  assert.equal(body.entries[0].chain.uses[0].problem, 'variable pending');
+});
+
+test('the pipeline of the cloned commit becomes a clone child of the deploy node, once', async (t) => {
+  const projects = ['top/app'];
+  const conf = pipeline({ project: 'top/conf', iid: 9, ref: 'v2', stages: ['validate'], jobs: [job('validate', 'validate', 'SUCCESS')] });
+  const s = await start({
+    watches: deployWatches(projects), pipelines: [...deployPipelines(projects), conf], rest: deployRest(projects), clone: CLONE,
+    heads: () => 'c0ffee00c0ffee00', shaPipeline: () => ({ iid: 9, status: 'SUCCESS' }), options: { cacheMs: 0 },
+  });
+  t.after(s.close);
+  await getChains(s);
+  const body = await getChains(s);
+  const deploy = body.entries[0].chain;
+  assert.deepEqual(deploy.children.map((c) => [c.project, c.iid, c.viaClone, c.useIndex]), [['top/conf', '9', true, 0]]);
+  assert.deepEqual(deploy.children[0].stages.map((st) => st.name), ['validate']);
 });

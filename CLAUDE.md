@@ -24,12 +24,13 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `npm test` | Runs the unit tests in `test/` |
 | `npm run test:ui` | Runs the UI tests in headless Chrome against a fake GitLab |
 | `npm run test:ui:live` | Runs the UI tests against the gitlab.com test suites. Needs `GITLAB_TOKEN`. With `E2E_RUN_PIPELINES=1` it also starts the `refs/service` pipelines and checks that the new one is shown after one refresh. |
-| `node e2e/gitlab/setup.mjs setup <suite>` | Creates or updates a GitLab test suite (`chains` or `refs`) |
-| `node e2e/gitlab/setup.mjs run <suite> [project]` | Starts the pipelines of a suite, or only those of one project |
+| `node e2e/gitlab/setup.mjs setup <suite>` | Creates or updates a GitLab test suite (`chains`, `refs` or `clones`) |
+| `node e2e/gitlab/setup.mjs run <suite> [project]` | Starts the pipelines of a suite, or only those of one project. A run entry can pass `variables`, and a `bump` entry waits for a pipeline of the run and then commits to a branch. |
 
 ## Configuration
 
 - `.env`: `GITLAB_TOKEN` (required, scope `read_api`), `GITLAB_URL` (default `https://gitlab.com`), `PORT` (default 3000), `WATCHES_PATH` (default `watches.json`), `CACHE_SEC` (default 20, 0 turns the cache off): how long a refresh result is kept for all tabs.
+- Clone dependencies in `.env`, all optional: `CLONE_URL_VARIABLE` (default empty, which turns the feature off), for example `ORIGIN_CLONE_URL`. `CLONE_BRANCH_FROM` (default `CI_COMMIT_TAG,RELEASE_REVISION`): the variables that give the cloned branch, first value wins. `CLONE_JOB` (default `deploy` when unset): a case-insensitive regex on the names of the jobs that clone. Set but empty, it matches no job: every pipeline of a project with the variable gets `uses`, and the clone time is the pipeline `startedAt`, which is earlier than the real clone.
 - `watches.json`: the list of watched entries. It is git-ignored. The server reads it on every request, so manual edits work without a restart.
 - The browser `localStorage` keeps only view settings: folded lanes, groups and subgroups (`collapsed:*`, `folded:*`), the refresh interval (`refreshSec`) and the sort mode (`sortMode`).
 
@@ -39,22 +40,24 @@ Every change to the code, the data model, the API, the tests or the commands mus
 |---|---|
 | `server.js` | Loads `.env`, builds the GitLab client and the app, and listens on 127.0.0.1 |
 | `src/config.js` | Reads the configuration and makes sure that the token is set |
-| `src/gitlab-url.js` | Parses pipeline, project and group links (including `/groups/...`) |
+| `src/gitlab-url.js` | Parses pipeline, project and group links (including `/groups/...`), and clone URLs (`parseCloneUrl`: HTTPS, SSH `git@host:path`, `$CI_SERVER_HOST`, a `GITLAB_URL` with a path) |
 | `src/gitlab-client.js` | REST and GraphQL client with error classes, a 15 s timeout, `Retry-After` on 429, and `stats()`: the request count and the last `RateLimit-Remaining` / `RateLimit-Reset` |
 | `src/latest-pipeline.js` | Finds the name of the latest tag of a project and keeps it for 5 min (`createTagNames`) |
-| `src/lookup.js` | Batched GraphQL queries with aliases: `runBatched` (chunks, split on a complexity error), start pipeline lookup of branch and tag lanes, active branches with `rootRef` |
-| `src/chain.js` | Builds the chain tree through GraphQL (`upstream`, `downstreamPipeline`). `createPipelineSource` loads the pipelines of one refresh in batched Probe and Details queries. |
+| `src/lookup.js` | Batched GraphQL queries with aliases: `runBatched` (chunks, split on a complexity error), start pipeline lookup of branch and tag lanes, active branches with `rootRef`, branch heads (`lookupHeads`, `HEAD_BATCH` = 12) and the pipeline of a commit on a ref (`lookupShaPipelines`, `SHA_BATCH` = 10) |
+| `src/chain.js` | Builds the chain tree through GraphQL (`upstream`, `downstreamPipeline`). `setCloneChildren` puts the pipelines of cloned commits in front of a node's children. `createPipelineSource` loads the pipelines of one refresh in batched Probe and Details queries. |
 | `src/pipeline-cache.js` | Full pipelines by `project#iid` with their `updatedAt`, shared by all refreshes; entries unused for 30 min are removed |
 | `src/groups.js` | Expands a group watch into member lanes and caches project lists for 5 min |
 | `src/branches.js` | Expands active-branches lanes into branch lanes with one batched query. Each branch lane carries its start pipeline (`start`). Keeps the last list of each project as a fallback. |
+| `src/variables.js` | Finds the value of a CI/CD variable: the project, then each parent group, nearest first. Keeps every scope result for 1 h (also 404 and 403) and reads at most 20 scopes per full refresh (`startRefresh`). |
+| `src/clone-deps.js` | Clone dependencies: for each pipeline node with a job matching `CLONE_JOB` and a project with `CLONE_URL_VARIABLE`, finds the cloned repository, branch and commit, the commit's pipeline and whether the branch moved on. Sets `node.uses`. |
 | `src/watches.js` | Reads `watches.json`, makes sure that every entry is valid, and writes the file atomically |
-| `src/app.js` | HTTP routes, the shared chain cache, the rate limit pause and the write queue |
+| `src/app.js` | HTTP routes, the shared chain cache, the rate limit pause, the write queue and the clone dependency stage (`attachDeps`) |
 | `public/layout.js` | Pure functions used by the page and the tests: layout, summary, duplicates, group tree, sorting, search, durations |
 | `public/app.js` | The page: rendering, refresh, picker, forms, folding, search and sort |
 | `public/index.html`, `public/style.css` | Markup and styles |
 | `test/` | Unit tests. `test/fixtures/pipelines.js` builds GraphQL-shaped pipelines and a fake client. |
-| `e2e/ui/` | UI tests: `browser.js` (a Chrome driver over the DevTools protocol), `fixture-server.js` (the real app with a fake GitLab), `ui.spec.js`, `live.spec.js` |
-| `e2e/gitlab/` | Test suites on gitlab.com: `chains/` and `refs/`, each with `suite.json` and CI templates |
+| `e2e/ui/` | UI tests: `browser.js` (a Chrome driver over the DevTools protocol), `fixture-server.js` (the real app with a fake GitLab; `top/app` deploys and clones `top/conf`, `top/refs/orders` deploys without a branch), `ui.spec.js`, `live.spec.js` |
+| `e2e/gitlab/` | Test suites on gitlab.com: `chains/`, `refs/` and `clones/` (a deploy job clones another repository), each with `suite.json` and CI templates |
 
 ## Data model: watches.json
 
@@ -87,7 +90,9 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `GET /api/chains[?fresh=1]` | `{ entries, groups, branchSets, rateLimitedUntil, stats }`. `fresh=1` skips the cache and the reuse of finished chains, and re-reads group lists and latest tag names. |
 | `POST /api/chains/:id/refresh` | Rebuilds one lane now and patches the cached list. Returns `{ entry, rateLimitedUntil, stats }`. |
 
-`stats.gitlabRequests` is the number of GitLab calls that the response cost, counted per response. `stats.ms` of `/api/chains` has the time of each stage: `groups`, `branches`, `lookup`, `chains`, `total`; the header tooltip shows it. A cached response repeats the number of the run that built it. The page shows it in the header as `· N requests`.
+A pipeline node in a chain can carry clone children: pipeline nodes with `viaClone: true` and `useIndex` (the index of their dep in `uses`), first in `children`. It can carry `uses: [{ project, branch, refType, sha, exact, pushedAt, committedAt, commitUrl, pipeline: { iid, status, webUrl } | null, changedAfter, checkError, problem }]`: the repository that its clone job cloned. `refType` is `branch` or `tag`. `exact` is true when the commit comes from a push event (`pushedAt`), false when it was picked by commit date (`committedAt`). `checkError` is the error of a failed head or commit pipeline check with no earlier answer. `problem` is null or one of `branch unknown`, `branch not found`, `not cloned yet`, `variable pending`, `commit pending`, `<VAR> has several environment scopes and none is *`, `<VAR> is not a link to <host>`, `no access to <project>`, or a GitLab error text.
+
+`stats.gitlabRequests` is the number of GitLab calls that the response cost, counted per response. `stats.ms` of `/api/chains` has the time of each stage: `groups`, `branches`, `lookup`, `chains`, `deps`, `total`; the header tooltip shows it. A cached response repeats the number of the run that built it. The page shows it in the header as `· N requests`.
 
 The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or `[::1]`, and returns 403 otherwise (DNS rebinding). Changes to `watches.json` run one at a time and are written through a temporary file and a rename.
 
@@ -101,11 +106,15 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - The latest tag comes from push events (`events?action=pushed`, `push_data.ref_type = tag`, `action = created`). Removed tags are skipped. Without events, the tag with the newest commit is used.
 - A job named `pages` makes GitLab add a `pages:deploy` job. Do not use that name in test CI files.
 - One GraphQL query can ask many projects through aliases (`l0: project(...) {...} l1: ...`). It counts as one request. With `graphqlPartial`, an error in one alias (its `path[0]`) keeps the data of the others. A missing project is a null alias.
-- The GraphQL complexity limit with a token is 250. A query over it fails with a "complexity" message, and `runBatched` splits the batch in two. Measured: 20 lookup aliases cost 183, 12 branch aliases cost 219 (20 cost 363), 25 probe aliases cost 28, 4 full pipelines with 100 jobs cost 227.
+- The GraphQL complexity limit with a token is 250. A query over it fails with a "complexity" message, and `runBatched` splits the batch in two. Measured: 20 lookup aliases cost 183, 12 branch aliases cost 219 (20 cost 363), 25 probe aliases cost 28, 4 full pipelines with 100 jobs cost 227. Heads aliases (`tree(ref:) { lastCommit }`): 14 cost 241, 20 cost 343. Sha pipeline aliases with two fields (`pipelines(sha:, ref:)` and `pipelines(sha:)`): 10 cost 193, 13 cost 250.
 - GitLab changes a pipeline's `updatedAt` on a status change of the pipeline. A job change inside a running pipeline probably does not change it. So only a finished pipeline is reused by `updatedAt`. A retry or a new downstream pipeline makes a finished pipeline run again, which changes its status and its `updatedAt`.
+- GraphQL `Pipeline` has no `tag` field (REST has it). `refPath` is `refs/tags/<name>` for a tag pipeline and `refs/heads/<name>` for a branch.
 - `pipelines(ref:, first: 1)` gives the newest pipeline of a ref. For a tag lane the query adds `scope: TAGS`, because a branch can have the same name.
 - gitlab.com free plan: 100 API requests per minute per user (`burst_traffic_per_user_free_plan`). It is shared with `glab` and every other client of the token.
 - CI jobs on gitlab.com need an identity-verified account.
+- CI/CD variables: `GET /projects/:id/variables/:key` and `GET /groups/:id/variables/:key` give `{ key, value }`, a 404 when the key is not defined in that scope, and a 403 without the right. GitLab shows variables only to Maintainers and Owners. On 2026-12-12 a token with `read_api` and `api` read a group variable list (200). A token with only `read_api` was not tested: `read_api` covers GET endpoints, so it probably works. A key defined for several environments gives 409; `?filter[environment_scope]=*` reads the `*` one.
+- Push events (`events?action=pushed&before=<YYYY-MM-DD>`) give `created_at` and `push_data { ref, ref_type, commit_to, action }`; `action: removed` has `commit_to: null`. `before` excludes its day. The newest push of a branch before a time is its head at that time, also after a rebase or force-push.
+- `repository { tree(ref:, refType: HEADS) }` reads only the branch; without `refType` a tag with the same name wins. REST `commits?ref_name=refs/heads/<name>` takes a full ref. `git clone -b <name>` takes the branch before a tag of the same name.
 
 ## Server behavior
 
@@ -117,12 +126,15 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - The state of a lane (`lastGood`, `checks`) is dropped when the lane is gone after a full refresh.
 - `POST /api/chains/:id/refresh` for an active-branches header id returns 404.
 - Before the limit: when the last response says `RateLimit-Remaining` < 20 (`RESERVE`), a refresh builds only running lanes and lanes without a chain until `RateLimit-Reset`. Finished lanes show their last chain as "old data" and cost nothing. Without the headers nothing changes.
+- Measured on 2026-12-12 with the live watches (2 test suite groups, 14 lanes, no deploy job, `CLONE_URL_VARIABLE=ORIGIN_CLONE_URL`): 11 requests for the first refresh, 1 for the next two; `stats.ms.deps` 0 to 1 ms. A refresh with real clone deps is not measured yet.
 - Measured on 2026-12-11 with the live watches (2 groups, 22 lanes): before batching a refresh cost 61 requests, then 51. After: 16 for the first refresh, 2 for the next (1 lookup, 1 branch query).
 - After a 429 the server stops calling GitLab until `Retry-After`. Lanes then show the last good data with the label "old data".
 - Pipelines are cached by `updatedAt`. A refresh probes the finished known pipelines of each lane (its last chain from the same start pipeline) in one batched Probe query (`PROBE_BATCH` = 25). It loads in full, in Details queries (`DETAIL_BATCH` = 4), the new and changed ones and every pipeline in an active status. The start pipeline's `updatedAt` comes from the lookup, so it needs no probe. `fresh=1` and the lane refresh load every pipeline in full.
 - Active statuses (`ACTIVE_STATUSES` in `src/chain.js`): `created`, `waiting_for_resource`, `preparing`, `pending`, `running`, `scheduled`, `canceling`.
 - A finished chain (no pipeline or trigger in an active status) is reused without any probe for 5 min (`FINISHED_RECHECK_MS`), while its start pipeline keeps the same iid and `updatedAt`. `fresh=1` and the lane refresh skip the reuse. A retried child of a finished chain shows up within 5 min.
 - Calls of all lanes in one turn of the event loop go into one batch. Children of one node load together. The walk up to the root, job pages over 100 and event pages load one after another.
+- Clone dependencies (only with `CLONE_URL_VARIABLE`): after the chain stage, every pipeline node with a job matching `CLONE_JOB` and a project where the variable is defined gets `uses`. The clone job is the matching job that started last; without a started one, the first match. With an empty `CLONE_JOB` the pipeline stands for the clone job. Clone children of the last refresh are skipped by the deps stage and by `chainRefs`. The clone URL is the variable value from the project, else the nearest parent group. The branch is the first value of `CLONE_BRANCH_FROM`: `CI_COMMIT_TAG` is the ref of a tag pipeline, other names come from `GET /projects/:id/pipelines/:id/variables`. The commit is the `commit_to` of the newest push event of that ref before the clone job `startedAt`, the branch before a tag. Without such an event in the newest 100, it is `commits?ref_name=refs/heads/<branch>&until=<startedAt>`, else the commit of `refs/tags/<branch>` (`exact: false`). A clone job without `startedAt` gives "not cloned yet" and no call: its branch is shown only when it comes from the tag. A variable scope that answers 403 (a Developer token) is skipped; with no readable value the node gets no `uses`. Only a branch gets a head check; a tag does not move.
+- Clone dependency caches: variable scopes 1 h (also "not defined", 403 and 409 without `*`), at most 20 variable reads per full refresh (the rest show "variable pending" and resolve in the next refreshes; an expired value is used while the budget is spent), pipeline variables and commits for the process (a 403 for 1 h, other failures for 5 min; a 429 and a 401 are not kept), at most 20 REST reads of pipeline variables and push events per full refresh (`CLONE_READS_PER_REFRESH`; the rest show "commit pending"), the pipeline of a commit on the cloned ref, else any pipeline of the commit, until it is finished ("no pipeline" is asked again after `FINISHED_RECHECK_MS`). The pipeline of each cloned commit loads in full through the shared pipeline source and becomes a clone child; offline only a pipeline in the pipeline cache is drawn, the branch head for `FINISHED_RECHECK_MS`. `fresh=1` and the lane refresh re-read heads and commit pipelines. All lanes of one refresh share one Heads query batch and one ShaPipelines query batch. Reused finished chains are attached too, so their deps are cheap and pending ones resolve. An error never fails a lane. A 429 or a 401, also inside the Heads or ShaPipelines batch, starts the pause or the auth error; a node whose own resolution hit it keeps its last `uses`. The lane refresh may make up to 10 variable reads and 10 REST reads (`LANE_VARIABLE_READS`) even when the full refresh spent its budget. During a 429 pause and in the `RESERVE` saving mode the deps stage makes no call: rebuilt chains get their deps from the caches (`attach(..., { offline: true })`).
 - The chain walk stops at depth 10. A pipeline reached twice gets a `duplicate` stub.
 
 ## Page behavior
@@ -135,10 +147,12 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 - The ref picker shows "latest tag" only for a project with tags, and "all active branches" only for a project with a branch other than the default one. The first load without a search decides this. The mode that the lane uses now always stays in the list.
 - Active branches: a project header, then a lane per branch. The default branch is always first.
 - Sort modes: as added, newest first, problems first, name. Sorting works on each level of the tree.
-- Search matches the project, ref, group and every pipeline in the chain. All words must match. Folds are ignored while searching.
+- Search matches the project, ref, group, every pipeline in the chain and the repositories and branches they clone. All words must match. Folds are ignored while searching.
 - Auto refresh does not run while the tab is hidden. When the tab is shown again and the last refresh is older than one interval, a refresh starts at once.
 - "no connection to the server" means only that the request failed. A server error shows the server message in the banner. An error while drawing the data shows its message in the banner and goes to the browser console.
 - Refresh buttons are disabled while their request runs. The spinner and the faded graph appear only after 200 ms.
+- A pipeline node with `uses` shows one line per cloned repository under its header (`USES_H` = 18 px): `↳ <repo> · <branch> @ <sha 8>` with the status icon of the commit's pipeline and a link to the commit. If the branch has newer commits, the line ends with a "⚠" badge whose tooltip says "changed after deploy". A dep with a problem shows `↳ <problem> · <repo> · <branch>` in gray: the problem goes first, because a 200 px node cuts the end of the line.
+- The pipeline of each cloned commit is a child node of the deploy node (`viaClone: true`, `useIndex`), drawn right of it with a violet solid arrow (`#8250df`) from its ↳ line and a "git clone" label, and a violet border. Clone children come before trigger children, so the arrows do not cross. Their own triggers are not followed. They do not count in the lane summary. A dep with a problem has no arrow.
 - Durations come from `startedAt`/`finishedAt`. Running ones count up every second on the page.
 
 ## Tests

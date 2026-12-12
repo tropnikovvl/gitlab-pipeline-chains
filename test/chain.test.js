@@ -273,9 +273,10 @@ test('nodes and jobs carry start, finish and duration', () => {
   );
 });
 
-test('the pipeline query asks for start, finish and duration', async () => {
+test('the pipeline query asks for start, finish, duration and refPath', async () => {
   const { PIPELINE_QUERY } = await import('../src/chain.js');
-  assert.match(PIPELINE_QUERY, /id iid status ref sha createdAt updatedAt startedAt finishedAt path source/);
+  // GitLab GraphQL has no `tag` field on Pipeline; refPath is `refs/tags/<name>` for a tag.
+  assert.match(PIPELINE_QUERY, /id iid status ref refPath sha createdAt updatedAt startedAt finishedAt path source/);
   assert.match(PIPELINE_QUERY, /name status webPath kind startedAt finishedAt duration/);
 });
 
@@ -326,4 +327,41 @@ test('an alias error in a detail query is a GitlabError of that pipeline only', 
   const results = await loadDetails(c, [{ project: 'group/deploy', iid: '991' }, { project: 'group/docs', iid: '207' }]);
   assert.ok(results.get('group/deploy#991').error instanceof GitlabError);
   assert.equal(results.get('group/docs#207').iid, '207');
+});
+
+test('normalizePipeline sets tag from refPath', async () => {
+  const { normalizePipeline } = await import('../src/chain.js');
+  const raw = { id: 'gid://gitlab/Ci::Pipeline/1', iid: '1', status: 'SUCCESS', ref: 'v1', refPath: 'refs/tags/v1', sha: 's', path: '/g/a/-/pipelines/1', project: { fullPath: 'g/a' }, stages: { nodes: [] }, jobs: { nodes: [] } };
+  assert.equal(normalizePipeline(raw, 'https://gitlab.com').node.tag, true);
+  assert.equal(normalizePipeline({ ...raw, refPath: 'refs/heads/v1' }, 'https://gitlab.com').node.tag, false);
+  assert.equal(normalizePipeline({ ...raw, refPath: undefined }, 'https://gitlab.com').node.tag, false);
+});
+
+test('setCloneChildren puts cloned pipelines first, shifts trigger childIndex, and replaces the last ones', async () => {
+  const { setCloneChildren } = await import('../src/chain.js');
+  const triggered = { kind: 'pipeline', project: 'g/docs', children: [] };
+  const node = {
+    kind: 'pipeline', project: 'g/app', children: [triggered],
+    stages: [{ name: 'deploy', jobs: [{ name: 'deploy', childIndex: null }, { name: 'trigger-docs', childIndex: 0 }] }],
+  };
+  const conf = (iid) => ({ kind: 'pipeline', project: 'g/conf', iid, children: [] });
+  setCloneChildren(node, [{ node: conf('1'), useIndex: 0 }]);
+  assert.deepEqual(node.children.map((c) => c.project), ['g/conf', 'g/docs']);
+  assert.equal(node.children[0].viaClone, true);
+  assert.equal(node.children[0].useIndex, 0);
+  assert.equal(node.stages[0].jobs[1].childIndex, 1);
+  setCloneChildren(node, [{ node: conf('2'), useIndex: 0 }]);
+  assert.deepEqual(node.children.map((c) => c.iid ?? c.project), ['2', 'g/docs']);
+  assert.equal(node.stages[0].jobs[1].childIndex, 1);
+  setCloneChildren(node, []);
+  assert.deepEqual(node.children, [triggered]);
+  assert.equal(node.stages[0].jobs[1].childIndex, 0);
+});
+
+test('chainRefs leaves out clone children', async () => {
+  const { chainRefs } = await import('../src/chain.js');
+  const clone = { kind: 'pipeline', project: 'g/conf', iid: '9', viaClone: true, children: [] };
+  const child = { kind: 'pipeline', project: 'g/docs', iid: '2', children: [] };
+  const root = { kind: 'pipeline', project: 'g/app', iid: '1', children: [clone, child] };
+  assert.deepEqual(chainRefs(root), [{ project: 'g/app', iid: '1' }, { project: 'g/docs', iid: '2' }]);
 });

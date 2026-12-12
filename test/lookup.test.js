@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildLookupQuery, parseLookup, lookupStarts } from '../src/lookup.js';
+import { buildLookupQuery, parseLookup, lookupStarts, buildHeadsQuery, parseHeads, lookupHeads, buildShaPipelinesQuery, parseShaPipelines, lookupShaPipelines } from '../src/lookup.js';
 import { GitlabComplexityError, GitlabError, GitlabNotFoundError } from '../src/gitlab-client.js';
 
 const items = [
@@ -92,4 +92,74 @@ test('an error without a path gives its message to the empty aliases, not "not f
   assert.ok(map.get('a').error instanceof GitlabError);
   assert.match(map.get('a').error.message, /Timeout on validation/);
   assert.equal(map.get('b'), null);
+});
+
+const heads = [
+  { key: 'a', project: 'g/conf', branch: 'main' },
+  { key: 'b', project: 'g/src', branch: 'v1.4.0' },
+];
+
+test('the heads query has one alias per item and its variables', () => {
+  const { query, variables } = buildHeadsQuery(heads);
+  assert.match(query, /^query Heads\(\$p0: ID!, \$r0: String, \$p1: ID!, \$r1: String\)/);
+  assert.match(query, /h0: project\(fullPath: \$p0\) \{ repository \{ tree\(ref: \$r0, refType: HEADS\) \{ lastCommit \{ sha committedDate webPath \} \} \} \}/);
+  assert.deepEqual(variables, { p0: 'g/conf', r0: 'main', p1: 'g/src', r1: 'v1.4.0' });
+});
+
+test('parseHeads: a commit, null for a missing branch, an error for a missing project or an alias error', () => {
+  const items = [...heads, { key: 'c', project: 'g/gone', branch: 'main' }, { key: 'd', project: 'g/broken', branch: 'main' }];
+  const map = parseHeads(items, {
+    h0: { repository: { tree: { lastCommit: { sha: 'abc', committedDate: '2026-12-11T10:00:00Z', webPath: '/g/conf/-/commit/abc' } } } },
+    h1: { repository: { tree: null } },
+    h2: null,
+    h3: null,
+  }, [{ message: 'boom', path: ['h3', 'repository'] }]);
+  assert.deepEqual(map.get('a'), { sha: 'abc', committedAt: '2026-12-11T10:00:00Z', webPath: '/g/conf/-/commit/abc' });
+  assert.equal(map.get('b'), null);
+  assert.ok(map.get('c').error instanceof GitlabNotFoundError);
+  assert.match(map.get('d').error.message, /boom/);
+});
+
+const shas = [
+  { key: 'a', project: 'g/conf', sha: 'abc', ref: 'release-1' },
+  { key: 'b', project: 'g/src', sha: 'def', ref: 'v1' },
+];
+
+test('the sha pipelines query asks for the pipeline of the same ref and for any pipeline of the commit', () => {
+  const { query, variables } = buildShaPipelinesQuery(shas);
+  assert.match(query, /^query ShaPipelines\(\$p0: ID!, \$s0: String, \$r0: String, \$p1: ID!, \$s1: String, \$r1: String\)/);
+  assert.match(query, /s0: project\(fullPath: \$p0\) \{ ref: pipelines\(sha: \$s0, ref: \$r0, first: 1\) \{ nodes \{ iid status path \} \} any: pipelines\(sha: \$s0, first: 1\) \{ nodes \{ iid status path \} \} \}/);
+  assert.deepEqual(variables, { p0: 'g/conf', s0: 'abc', r0: 'release-1', p1: 'g/src', s1: 'def', r1: 'v1' });
+});
+
+test('parseShaPipelines: the pipeline of the same ref first, else any, null for none, errors per alias', () => {
+  const items = [...shas, { key: 'c', project: 'g/gone', sha: 'x', ref: 'main' }, { key: 'd', project: 'g/broken', sha: 'y', ref: 'main' }, { key: 'e', project: 'g/none', sha: 'z', ref: 'main' }];
+  const node = (iid, status) => ({ nodes: [{ iid, status, path: `/g/-/pipelines/${iid}0` }] });
+  const map = parseShaPipelines(items, {
+    s0: { ref: node('5', 'RUNNING'), any: node('6', 'SUCCESS') },
+    s1: { ref: { nodes: [] }, any: node('7', 'FAILED') },
+    s2: null,
+    s3: null,
+    s4: { ref: { nodes: [] }, any: { nodes: [] } },
+  }, [{ message: 'boom', path: ['s3', 'ref'] }]);
+  assert.deepEqual(map.get('a'), { iid: '5', status: 'running', webPath: '/g/-/pipelines/50' });
+  assert.deepEqual(map.get('b'), { iid: '7', status: 'failed', webPath: '/g/-/pipelines/70' });
+  assert.ok(map.get('c').error instanceof GitlabNotFoundError);
+  assert.match(map.get('d').error.message, /boom/);
+  assert.equal(map.get('e'), null);
+});
+
+test('lookupHeads and lookupShaPipelines send one query per batch', async () => {
+  const sent = [];
+  const client = {
+    async graphqlPartial(query, variables) {
+      sent.push(query.match(/^query (\w+)/)[1]);
+      return { data: {}, errors: [] };
+    },
+  };
+  const h = await lookupHeads(client, heads);
+  const s = await lookupShaPipelines(client, shas);
+  assert.deepEqual(sent, ['Heads', 'ShaPipelines']);
+  assert.equal(h.size, 2);
+  assert.equal(s.size, 2);
 });

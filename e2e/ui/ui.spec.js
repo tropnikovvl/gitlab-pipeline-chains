@@ -4,7 +4,7 @@
 import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { launchBrowser, findChrome } from './browser.js';
-import { startFixtureServer } from './fixture-server.js';
+import { startFixtureServer, CONF_CLONED } from './fixture-server.js';
 
 const skip = findChrome() ? false : 'Chrome not found; set CHROME_PATH';
 
@@ -358,7 +358,7 @@ test('an error while drawing the page shows its message, not "no connection"', {
 
 test('the header tooltip shows the time of each stage of the last refresh', { skip }, async () => {
   const title = await page.eval(() => document.getElementById('updated').title);
-  assert.match(title, /^groups \d+ ms · branches \d+ ms · lookup \d+ ms · chains \d+ ms · total \d+ ms$/);
+  assert.match(title, /^groups \d+ ms · branches \d+ ms · lookup \d+ ms · chains \d+ ms · deps \d+ ms · total \d+ ms$/);
 });
 
 test('a server error of a lane refresh shows the server message', { skip }, async () => {
@@ -406,4 +406,48 @@ test('the ref picker keeps the mode a lane uses now, even when the project has n
   } finally {
     await other.close();
   }
+});
+
+test('a deploy node shows its cloned repo, branch and commit', { skip }, async () => {
+  const line = await page.eval(new Function(`
+    const uses = ${laneOf('app')}.querySelector('.node .uses');
+    return uses && { title: uses.title, text: uses.querySelector('.uses-text').textContent, href: uses.getAttribute('href'), icon: uses.querySelector('.icon')?.className, badge: uses.querySelector('.badge')?.title, badgeText: uses.querySelector('.badge')?.textContent };
+  `));
+  assert.ok(line, 'no uses line in the app node');
+  assert.equal(line.text, '↳ conf · v2 @ c0ffee00');
+  assert.equal(line.href, `https://gitlab.com/top/conf/-/commit/${CONF_CLONED}`);
+  assert.match(line.icon, /st-success/);
+  // A short mark: a long badge leaves no room for the repo, branch and commit in a 200 px node.
+  assert.equal(line.badge, 'changed after deploy: the branch has newer commits');
+  assert.equal(line.badgeText, '⚠');
+  // The commit comes from a push event, so the tooltip says when it was pushed.
+  assert.match(line.title, /^clones top\/conf branch v2\ncommit c0ffee00/);
+  assert.match(line.title, /\npushed /);
+});
+
+test('a problem line starts with the problem, so a narrow node still shows it', { skip }, async () => {
+  const text = await page.eval(new Function(`return [...document.querySelectorAll('.node .uses.problem')].map((u) => u.textContent);`));
+  assert.ok(text.length > 0, 'no problem line');
+  for (const t of text) assert.match(t, /^↳ (branch unknown|branch not found|not cloned yet|variable pending|no access)/);
+});
+
+test('the pipeline of the cloned commit hangs off the uses row with a violet "git clone" arrow', { skip }, async () => {
+  const view = await page.eval(new Function(`
+    const lane = ${laneOf('app')};
+    const target = [...lane.querySelectorAll('.node')].find((n) => n.querySelector('.repo')?.textContent.includes('conf'));
+    const path = lane.querySelector('svg path.clone-edge');
+    const label = lane.querySelector('.clone-label');
+    const inner = lane.querySelector('.graph-inner').getBoundingClientRect();
+    const uses = lane.querySelector('.node .uses').getBoundingClientRect();
+    const start = path && path.getAttribute('d').match(/^M(-?[\\d.]+),(-?[\\d.]+)/).slice(1).map(Number);
+    return {
+      targetClass: target?.className, stroke: path?.getAttribute('stroke'), dash: path?.getAttribute('stroke-dasharray'),
+      label: label?.textContent, startY: start?.[1], usesMiddle: uses.top - inner.top + uses.height / 2,
+    };
+  `));
+  assert.match(view.targetClass ?? '', /clone-target/);
+  assert.equal(view.stroke, '#8250df');
+  assert.equal(view.dash, null);
+  assert.equal(view.label, 'git clone');
+  assert.ok(Math.abs(view.startY - view.usesMiddle) <= 1, `arrow starts at ${view.startY}, uses row middle ${view.usesMiddle}`);
 });

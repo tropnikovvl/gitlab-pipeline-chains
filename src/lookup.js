@@ -135,3 +135,91 @@ export function lookupBranches(client, items, { batch = BRANCH_BATCH, now = Date
     return parseBranches(chunk, data, errors);
   });
 }
+
+// Builds and parses one aliased query of a clone dependency: `fields(i)` is the alias body.
+function aliased(name, prefix, items, param, value, field) {
+  const params = [];
+  const fields = [];
+  const variables = {};
+  items.forEach((item, i) => {
+    params.push(`$p${i}: ID!`, `$${param}${i}: String`);
+    fields.push(`${prefix}${i}: project(fullPath: $p${i}) { ${field(i)} }`);
+    variables[`p${i}`] = item.project;
+    variables[`${param}${i}`] = value(item);
+  });
+  return { query: `query ${name}(${params.join(', ')}) {\n${fields.join('\n')}\n}`, variables };
+}
+
+function parseAliased(prefix, items, data, errors, pick) {
+  const { byIndex, general } = aliasErrors(errors, prefix);
+  const out = new Map();
+  items.forEach((item, i) => {
+    const project = data?.[`${prefix}${i}`];
+    if (byIndex.has(i)) out.set(item.key, { error: byIndex.get(i) });
+    else if (!project) out.set(item.key, { error: general ?? notVisible(item.project) });
+    else out.set(item.key, pick(project));
+  });
+  return out;
+}
+
+// Measured on 2026-12-12: 14 heads aliases cost 241, 20 cost 343 (over the limit). 12 cost about 207.
+export const HEAD_BATCH = 12;
+
+// items: [{ key, project, branch }]. The last commit of the tree root is the head of the branch.
+// refType: HEADS skips a tag with the same name, which git rev-parse would take first.
+export function buildHeadsQuery(items) {
+  return aliased('Heads', 'h', items, 'r', (item) => item.branch,
+    (i) => `repository { tree(ref: $r${i}, refType: HEADS) { lastCommit { sha committedDate webPath } } }`);
+}
+
+// Map<key, { sha, committedAt, webPath } | null | { error }>. null: the branch is not found.
+export function parseHeads(items, data, errors = []) {
+  return parseAliased('h', items, data, errors, (project) => {
+    const c = project.repository?.tree?.lastCommit;
+    return c ? { sha: c.sha, committedAt: c.committedDate, webPath: c.webPath } : null;
+  });
+}
+
+export function lookupHeads(client, items, { batch = HEAD_BATCH } = {}) {
+  return runBatched(items, batch, async (chunk) => {
+    const { query, variables } = buildHeadsQuery(chunk);
+    const { data, errors } = await client.graphqlPartial(query, variables);
+    return parseHeads(chunk, data, errors);
+  });
+}
+
+// Measured on 2026-12-12: 10 sha pipeline aliases (two pipelines fields each) cost 193, 13 cost 250.
+export const SHA_BATCH = 10;
+
+// items: [{ key, project, sha, ref }]. One commit can have pipelines of several refs (a branch and
+// a tag on the same commit): the pipeline of the cloned ref comes first, any pipeline is the fallback.
+export function buildShaPipelinesQuery(items) {
+  const params = [];
+  const fields = [];
+  const variables = {};
+  const nodes = '{ nodes { iid status path } }';
+  items.forEach((item, i) => {
+    params.push(`$p${i}: ID!`, `$s${i}: String`, `$r${i}: String`);
+    fields.push(`s${i}: project(fullPath: $p${i}) { ref: pipelines(sha: $s${i}, ref: $r${i}, first: 1) ${nodes} any: pipelines(sha: $s${i}, first: 1) ${nodes} }`);
+    variables[`p${i}`] = item.project;
+    variables[`s${i}`] = item.sha;
+    variables[`r${i}`] = item.ref;
+  });
+  return { query: `query ShaPipelines(${params.join(', ')}) {\n${fields.join('\n')}\n}`, variables };
+}
+
+// Map<key, { iid, status, webPath } | null | { error }>. null: the commit has no pipeline.
+export function parseShaPipelines(items, data, errors = []) {
+  return parseAliased('s', items, data, errors, (project) => {
+    const p = project.ref?.nodes?.[0] ?? project.any?.nodes?.[0];
+    return p ? { iid: String(p.iid), status: lower(p.status), webPath: p.path } : null;
+  });
+}
+
+export function lookupShaPipelines(client, items, { batch = SHA_BATCH } = {}) {
+  return runBatched(items, batch, async (chunk) => {
+    const { query, variables } = buildShaPipelinesQuery(chunk);
+    const { data, errors } = await client.graphqlPartial(query, variables);
+    return parseShaPipelines(chunk, data, errors);
+  });
+}

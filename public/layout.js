@@ -7,19 +7,23 @@ export const HEADER_H = 44;
 export const STAGE_H = 14;
 export const JOB_H = 16;
 export const STUB_H = 44;
+// One line per cloned repository (`node.uses`), right under the node header.
+export const USES_H = 18;
 // Arrows point at the middle of the target node's header.
 const EDGE_TARGET_Y = HEADER_H / 2;
 
 const jobCount = (node) => node.stages.reduce((n, s) => n + s.jobs.length, 0);
 
+const usesHeight = (node) => (node.uses?.length ?? 0) * USES_H;
+
 export function nodeHeight(node) {
   if (node.kind !== 'pipeline') return STUB_H;
-  return HEADER_H + node.stages.length * STAGE_H + jobCount(node) * JOB_H + 8;
+  return HEADER_H + usesHeight(node) + node.stages.length * STAGE_H + jobCount(node) * JOB_H + 8;
 }
 
 // Vertical middle of the row of the job that points at children[childIndex].
 function triggerRowY(node, childIndex) {
-  let y = HEADER_H;
+  let y = HEADER_H + usesHeight(node);
   for (const stage of node.stages) {
     y += STAGE_H;
     for (const job of stage.jobs) {
@@ -43,13 +47,18 @@ export function layoutChain(root) {
     boxes.push(box);
     node.children.forEach((child, i) => {
       const childBox = place(child, depth + 1, y);
-      const rowY = node.kind === 'pipeline' ? triggerRowY(node, i) : null;
+      // A pipeline found through git clone hangs off its uses row; a triggered one off its trigger job.
+      const clone = Boolean(child.viaClone);
+      let rowY = null;
+      if (clone) rowY = HEADER_H + child.useIndex * USES_H + USES_H / 2;
+      else if (node.kind === 'pipeline') rowY = triggerRowY(node, i);
       edges.push({
         x1: box.x + NODE_WIDTH,
         y1: box.y + (rowY ?? h / 2),
         x2: childBox.x,
         y2: childBox.y + EDGE_TARGET_Y,
         dashed: child.kind === 'stub',
+        clone,
       });
     });
     return box;
@@ -74,6 +83,8 @@ export function summarizeChain(root) {
   let failed = 0;
   const levels = [];
   const walk = (node, depth) => {
+    // A cloned repository's pipeline is shown, but its result is not the result of this chain.
+    if (node.viaClone) return;
     if (node.kind === 'pipeline') {
       pipelines += 1;
       if (node.status === 'failed') failed += 1;
@@ -231,13 +242,16 @@ function chainNodes(node) {
 }
 
 // Text a lane can be found by: watched project and ref, group, and every pipeline of its chain
-// (project, ref, status), so "deploy" also finds the lane that shows deploy inside its chain.
+// (project, ref, status, cloned repository and branch), so "deploy" also finds the lane that shows deploy inside its chain.
 function searchText(entry) {
   const { watch } = entry;
   const parts = [watch.project, watch.group?.path, watch.ref?.name, watch.ref?.type === 'latest-tag' ? 'latest tag' : null];
   if (entry.chain) {
     for (const n of chainNodes(entry.chain)) {
-      if (n.kind === 'pipeline') parts.push(n.project, n.ref, n.status);
+      if (n.kind === 'pipeline') {
+        parts.push(n.project, n.ref, n.status);
+        for (const u of n.uses ?? []) parts.push(u.project, u.branch);
+      }
       else parts.push(n.label);
     }
   }

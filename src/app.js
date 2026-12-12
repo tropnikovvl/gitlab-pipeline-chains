@@ -7,7 +7,9 @@ import { projectId, GitlabError, GitlabAuthError, GitlabNotFoundError } from './
 import { createTagNames } from './latest-pipeline.js';
 import { lookupStarts } from './lookup.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { buildChain, createPipelineSource, chainRefs, ACTIVE_STATUSES } from './chain.js';
+import { createVariableResolver } from './variables.js';
+import { createCloneDeps } from './clone-deps.js';
+import { buildChain, createPipelineSource, chainRefs, normalizePipeline, setCloneChildren, ACTIVE_STATUSES, FINISHED_RECHECK_MS } from './chain.js';
 import { createPipelineCache } from './pipeline-cache.js';
 import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
 import { createBranchResolver, expandActiveBranches } from './branches.js';
@@ -49,10 +51,11 @@ const hostName = (host = '') => host.replace(/:\d+$/, '').toLowerCase();
 
 const RATE_LIMIT_MESSAGE = 'GitLab rate limit reached, waiting before the next request';
 
-// A finished chain whose start pipeline did not change is checked again after this time.
-const FINISHED_RECHECK_MS = 300_000;
 // With fewer GitLab requests left than this, finished lanes wait until RateLimit-Reset.
 const RESERVE = 20;
+// Reads that a lane refresh may make for its deploy nodes: variable scopes (a project and a few
+// parent groups), and pipeline variables and push events.
+const LANE_VARIABLE_READS = 10;
 // True when no pipeline or trigger of the chain can still change on its own.
 function isFinished(node) {
   if (ACTIVE_STATUSES.has(node.status)) return false;
@@ -93,6 +96,9 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   const tagNames = createTagNames({ client, now });
   // Full pipelines by updatedAt, shared by all refreshes: an unchanged pipeline is not loaded again.
   const pipelineCache = createPipelineCache({ now });
+  // Clone dependencies are on only with CLONE_URL_VARIABLE set.
+  const variables = config.clone?.variable ? createVariableResolver({ client, now }) : null;
+  const cloneDeps = variables ? createCloneDeps({ client, variables, clone: config.clone, gitlabUrl, now }) : null;
 
   // Lanes from watches.json: groups expand to their projects, active-branches lanes to their branches.
   // preferLast reuses known branch lists, so finding one lane or a 429 pause asks GitLab nothing new.
@@ -349,14 +355,79 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     t = performance.now();
     const entries = await Promise.all(lanes.map((w) => chainFor(w, starts.get(w.id), shared, options)));
     if (timing) timing.chains = performance.now() - t;
+    t = performance.now();
+    await attachDeps(entries, options.force, shared);
+    if (timing) timing.deps = performance.now() - t;
     return entries;
+  }
+
+  // True near the rate limit: only running lanes and lanes without a chain are built.
+  function savingRequests() {
+    const { remaining, resetAt } = client.stats();
+    return remaining !== null && remaining !== undefined && remaining < RESERVE && resetAt && now() < resetAt;
+  }
+
+  // Sets `uses` on the pipeline nodes of every built chain, a reused one too: its deps are cached,
+  // and a dep that waited for the read budget resolves now. Old data keeps its last deps.
+  // During a 429 pause or near the rate limit, the deps come from the caches only, so a chain
+  // that was rebuilt in this refresh still shows them. An error never fails a lane; a 429 starts the pause.
+  async function attachDeps(entries, force, source) {
+    if (!cloneDeps) return;
+    const offline = now() < blockedUntil || savingRequests();
+    if (offline) {
+      variables.startRefresh(0);
+      cloneDeps.startRefresh(0);
+    }
+    const roots = entries.filter((e) => e.chain && !e.stale).map((e) => e.chain);
+    const pause = (e) => {
+      if (e instanceof GitlabAuthError) throw e;
+      if (e instanceof GitlabError && e.status === 429) blockedUntil = Math.max(blockedUntil, now() + (e.retryAfterSec ?? 60) * 1000);
+    };
+    try {
+      await cloneDeps.attach(roots, { force, offline });
+    } catch (e) {
+      pause(e);
+    }
+    await attachCloneNodes(roots, source, offline || now() < blockedUntil, pause);
+  }
+
+  // The pipeline of each cloned commit becomes a child of the deploy node, drawn with a clone arrow.
+  // It loads through the shared source, like a triggered pipeline, but its own triggers are not
+  // followed. Offline, only a pipeline already in the cache is drawn.
+  async function attachCloneNodes(roots, source, offline, pause) {
+    const nodes = [];
+    const walk = (n) => {
+      if (!n || n.viaClone) return;
+      if (n.kind === 'pipeline') nodes.push(n);
+      n.children?.forEach(walk);
+    };
+    roots.forEach(walk);
+    await Promise.all(nodes.map(async (node) => {
+      const clones = [];
+      await Promise.all((node.uses ?? []).map(async (dep, useIndex) => {
+        if (!dep.project || !dep.pipeline) return;
+        const ref = { project: dep.project, iid: String(dep.pipeline.iid) };
+        let raw = null;
+        try {
+          raw = offline ? pipelineCache.get(`${ref.project}#${ref.iid}`)?.raw : await source.get(ref);
+        } catch (e) {
+          pause(e);
+        }
+        if (raw) clones.push({ node: normalizePipeline(raw, gitlabUrl).node, useIndex });
+      }));
+      clones.sort((a, b) => a.useIndex - b.useIndex);
+      setCloneChildren(node, clones);
+    }));
   }
 
   const newSource = (force = false) => createPipelineSource({ client, cache: pipelineCache, force });
 
   // stats.ms: the time of each stage, so a slow refresh shows where the time goes.
   async function computeChains({ force = false } = {}) {
-    const timing = { groups: 0, branches: 0, lookup: 0, chains: 0, total: 0 };
+    const timing = { groups: 0, branches: 0, lookup: 0, chains: 0, deps: 0, total: 0 };
+    // Each full refresh may read a limited number of CI/CD variables, pipelines and push events.
+    variables?.startRefresh();
+    cloneDeps?.startRefresh();
     const t = performance.now();
     const [result, requests] = await countRequests(() => buildAll(force, timing));
     timing.total = performance.now() - t;
@@ -375,9 +446,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     if (now() < blockedUntil) {
       entries = list.map((w) => fromLastGood(w, RATE_LIMIT_MESSAGE));
     } else {
-      // Near the rate limit only running lanes and lanes without a chain are built.
-      const { remaining, resetAt } = client.stats();
-      const saving = remaining !== null && remaining !== undefined && remaining < RESERVE && resetAt && now() < resetAt;
+      const saving = savingRequests();
       const waits = (w) => saving && checks.get(w.id)?.finished && lastGood.has(w.id);
       const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force, gen }, timing);
       const byId = new Map(built.map((e) => [e.watch.id, e]));
@@ -416,6 +485,9 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       // An active-branches header is not a lane: its branch lanes refresh one by one.
       if (watch.ref?.type === 'active-branches') throw new HttpError(404, 'Not a lane');
       if (now() < blockedUntil) return fromLastGood(watch, RATE_LIMIT_MESSAGE);
+      // The ↻ of a lane reads the variable of its own deploy nodes even after a full refresh spent the budget.
+      variables?.ensureBudget(LANE_VARIABLE_READS);
+      cloneDeps?.ensureBudget(LANE_VARIABLE_READS);
       return (await buildEntries([watch], newSource(true), { force: true }))[0];
     });
     const rateLimitedUntil = now() < blockedUntil ? blockedUntil : null;

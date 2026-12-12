@@ -2,12 +2,13 @@
 //
 // Fake data:
 //   group "top"
-//     top/app                 success
+//     top/app                 success, runs for the tag v2, its job `deploy` clones top/conf
+//                             (ORIGIN_CLONE_URL on the group top); the branch v2 of top/conf moved on since
 //     top/e2e/backend         failed, triggers top/e2e/deploy
 //     top/e2e/deploy          failed
 //     top/e2e/inner/web       running, started 90 s ago
 //     top/refs/gateway        success, triggers top/refs/orders
-//     top/refs/orders         success
+//     top/refs/orders         success, its job `deploy` has no branch to clone ("branch unknown")
 //   solo/app (standalone)     branches main and develop, tags v1 and v2 (v2 is the newest)
 
 import http from 'node:http';
@@ -34,6 +35,10 @@ const LATEST = {
   'solo/app': { main: 10, develop: 11, v1: 12, v2: 13 },
 };
 
+// The commit of top/conf that top/app cloned, and the newer head of the branch v2.
+export const CONF_CLONED = 'c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00';
+const CONF_HEAD = 'beef0000beef0000beef0000beef0000beef0000';
+
 const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
 
 function withTimes(p, { started = 10, finished = 9 } = {}) {
@@ -46,7 +51,10 @@ function simple(project, iid, status = 'SUCCESS', extra = {}, times = {}) {
 
 function pipelines() {
   return [
-    simple('top/app', 1, 'SUCCESS', {}, { started: 30, finished: 29 }),
+    withTimes(pipeline({
+      project: 'top/app', iid: 1, ref: 'v2', tag: true, stages: ['build', 'deploy'],
+      jobs: [job('build', 'build', 'SUCCESS'), job('deploy', 'deploy', 'SUCCESS', { startedAt: minutesAgo(29.5) })],
+    }), { started: 30, finished: 29 }),
     withTimes(pipeline({
       project: 'top/e2e/backend', iid: 2, status: 'FAILED', stages: ['build', 'deploy'],
       jobs: [job('compile', 'build', 'SUCCESS'), job('trigger-deploy', 'deploy', 'FAILED', { bridge: true, downstream: link('top/e2e/deploy', 3) })],
@@ -57,7 +65,13 @@ function pipelines() {
       project: 'top/refs/gateway', iid: 5, stages: ['build', 'deploy'],
       jobs: [job('build', 'build', 'SUCCESS'), job('orders', 'deploy', 'SUCCESS', { bridge: true, downstream: link('top/refs/orders', 6) })],
     }), { started: 60, finished: 58 }),
-    simple('top/refs/orders', 6, 'SUCCESS', { source: 'pipeline', upstream: link('top/refs/gateway', 5) }, { started: 59, finished: 58 }),
+    // The pipeline of the commit that top/app cloned: drawn as a clone child of top/app.
+    withTimes(pipeline({ project: 'top/conf', iid: 70, ref: 'v2', stages: ['validate'], jobs: [job('validate', 'validate', 'SUCCESS')] }), { started: 61, finished: 60 }),
+    // A deploy on a branch without RELEASE_REVISION: the clone line says "branch unknown".
+    withTimes(pipeline({
+      project: 'top/refs/orders', iid: 6, source: 'pipeline', upstream: link('top/refs/gateway', 5), stages: ['deploy'],
+      jobs: [job('deploy', 'deploy', 'SUCCESS', { startedAt: minutesAgo(58.5) })],
+    }), { started: 59, finished: 58 }),
     simple('solo/app', 10, 'SUCCESS', { ref: 'main' }, { started: 20, finished: 19 }),
     simple('solo/app', 11, 'SUCCESS', { ref: 'develop' }, { started: 15, finished: 14 }),
     simple('solo/app', 12, 'SUCCESS', { ref: 'v1' }, { started: 50, finished: 49 }),
@@ -86,7 +100,12 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
     if (project === 'top/refs/orders') return [];
     return LATEST[project] ? Object.keys(LATEST[project]).filter((r) => !r.startsWith('v')) : null;
   };
-  const gql = fakeGraphqlClient(pipelines(), { latest, branches });
+  const gql = fakeGraphqlClient(pipelines(), {
+    latest,
+    branches,
+    heads: (project, branch) => (project === 'top/conf' && branch === 'v2' ? CONF_HEAD : null),
+    shaPipeline: (project, sha) => (project === 'top/conf' && sha === CONF_CLONED ? { iid: 70, status: 'SUCCESS' } : null),
+  });
   const pause = () => new Promise((r) => setTimeout(r, control.delayMs));
   let requests = 0;
   const guard = async () => {
@@ -108,6 +127,10 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
     async rest(path, query = {}) {
       await guard();
       if (path === '/groups/top') return { id: 1, full_path: 'top' };
+      if (path === '/groups/top/variables/ORIGIN_CLONE_URL') return { key: 'ORIGIN_CLONE_URL', value: 'gitlab.com/top/conf.git' };
+      if (path === '/projects/top%2Fconf/events') {
+        return [{ created_at: minutesAgo(60), push_data: { ref: 'v2', ref_type: 'branch', commit_to: CONF_CLONED, action: 'pushed' } }];
+      }
       const m = path.match(/^\/projects\/([^/]+)(\/.*)?$/);
       if (!m) throw new GitlabNotFoundError();
       const project = decodeURIComponent(m[1]);
@@ -151,7 +174,8 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
     },
   };
 
-  const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath };
+  const clone = { variable: 'ORIGIN_CLONE_URL', branchFrom: ['CI_COMMIT_TAG', 'RELEASE_REVISION'], jobPattern: /^deploy$/i };
+  const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath, clone };
   const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, cacheMs: 0 }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://localhost:${server.address().port}/`;
