@@ -60,8 +60,9 @@ Every change to the code, the data model, the API, the tests or the commands mus
 | `public/layout.js` | Pure functions used by the page and the tests: layout, summary, header status counts and texts (`countMemberStatus`, `memberStatusParts`), the drawn pipeline status and the labels of jobs that did not run (`pipelineStatus`, `jobWaitLabel`, `depStatus` for the ↳ icon), duplicates, group tree, sorting, search, durations |
 | `public/app.js` | The page: rendering, refresh, picker, forms, folding, search and sort |
 | `public/index.html`, `public/style.css` | Markup and styles |
+| `.github/workflows/test.yml` | GitHub Actions on pull requests into `master`: job `unit` runs `npm test`, job `ui` runs `npm run test:ui` on `ubuntu-latest` with Node 26. No live tests, no secrets. |
 | `test/` | Unit tests. `test/fixtures/pipelines.js` builds GraphQL-shaped pipelines and a fake client. |
-| `e2e/ui/` | UI tests: `browser.js` (a Chrome driver over the DevTools protocol), `fixture-server.js` (the real app with a fake GitLab; `top/app` deploys and clones `top/conf`, `top/refs/orders` deploys without a branch, `top/refs/gateway` has a passed trigger `notify` without a downstream (a no-access stub), `solo/release` is a `manual` pipeline with a passed deploy and a waiting rollback; options `snapshot` and `hold`, a promise that every GitLab call waits for; it writes its snapshot to its temporary folder), `ui.spec.js`, `live.spec.js` |
+| `e2e/ui/` | UI tests: `browser.js` (a Chrome driver over the DevTools protocol, and `chromeSkipReason`: skip or fail when Chrome is missing), `fixture-server.js` (the real app with a fake GitLab; `top/app` deploys and clones `top/conf`, `top/refs/orders` deploys without a branch, `top/refs/gateway` has a passed trigger `notify` without a downstream (a no-access stub), `solo/release` is a `manual` pipeline with a passed deploy and a waiting rollback; options `snapshot` and `hold`, a promise that every GitLab call waits for; it writes its snapshot to its temporary folder), `ui.spec.js`, `live.spec.js` |
 | `docs/images/` | README screenshots, taken from the UI test fixture server (`e2e/ui/fixture-server.js`) in headless Chrome at scale 2 |
 | `e2e/gitlab/` | Test suites on gitlab.com: `chains/`, `refs/`, `clones/` (a deploy job clones another repository) and `statuses/` (subgroups with every pipeline status and projects without pipelines, for the header status summary; `deploys/` has deploy pipelines with a manual rollback), each with `suite.json` and CI templates |
 
@@ -176,4 +177,7 @@ The server answers only requests with `Host` set to `localhost`, `127.0.0.1` or 
 
 - Unit tests cover every module in `src/` and `public/layout.js`.
 - UI tests drive the real page. Check that a new UI test can fail: break the feature on purpose, run the test, then restore.
+- If `CI` is set (not empty, `false` or `0`) and Chrome is not found, `e2e/ui/ui.spec.js` fails (`chromeSkipReason` in `e2e/ui/browser.js`). Without `CI` it skips. `test/ui-browser.test.js` tests this rule.
+- `launchBrowser` waits up to 10 s (`portWaitMs`) for the DevTools port and stops early when Chrome exits. On failure it kills Chrome and puts the end of Chrome's stderr into the error, for example a sandbox failure on the CI runner.
+- GitHub Actions runs the unit tests and the UI tests on every pull request into `master` (`.github/workflows/test.yml`). The live tests run only on a developer machine.
 - Live UI tests expect the `chains` and `refs` suites set up and run once. One run costs about 30 API requests. They print the request count of two refreshes and expect the second to cost at most 5.
