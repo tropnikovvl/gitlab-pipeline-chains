@@ -731,18 +731,22 @@ async function refresh(fresh = false) {
     if (!fresh) return inFlight;
     await inFlight;
   }
-  inFlight = load(fresh).finally(() => { inFlight = null; });
+  // After a startup snapshot the page asks again at once and waits for the running refresh.
+  inFlight = load(fresh)
+    .then((fromSnapshot) => (fromSnapshot ? load(false, true) : undefined))
+    .finally(() => { inFlight = null; });
   return inFlight;
 }
 
 let lastRefreshAt = 0;
 
-async function load(fresh) {
+// Returns true when the answer is the startup snapshot of the server.
+async function load(fresh, wait = false) {
   lastRefreshAt = Date.now();
   let res;
   let body;
   try {
-    res = await showBusy(null, () => fetch(fresh ? '/api/chains?fresh=1' : '/api/chains'));
+    res = await showBusy(null, () => fetch(fresh ? '/api/chains?fresh=1' : wait ? '/api/chains?wait=1' : '/api/chains'));
     body = await res.json();
   } catch {
     $('offline').hidden = false;
@@ -765,10 +769,23 @@ async function load(fresh) {
       render(body.entries, body.groups ?? [], body.branchSets ?? []);
       showRateLimit(body.rateLimitedUntil);
     }
-    stamp(body.stats);
+    if (res.ok && body.snapshotAt) stampSnapshot(body.snapshotAt);
+    else stamp(body.stats);
+    // An error answer has no stage times: the tooltip of the snapshot or of an old refresh goes.
+    if (!res.ok) $('updated').title = '';
+    return Boolean(res.ok && body.snapshotAt);
   } catch (e) {
     showPageError(e);
   }
+}
+
+// The data of the last server run, shown while the first refresh after a start runs:
+// the header gives its time in place of the time of a refresh.
+function stampSnapshot(at) {
+  const time = new Date(at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const updated = $('updated');
+  updated.textContent = `data from ${time} · updating…`;
+  updated.title = 'Data of the last server run. The first refresh after the server start is running.';
 }
 
 // A bug in the page is not a lost connection: it shows its message and goes to the console.

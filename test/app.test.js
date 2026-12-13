@@ -5,13 +5,14 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
+import { readSnapshot } from '../src/snapshot.js';
 import { GitlabError, GitlabAuthError, GitlabNotFoundError } from '../src/gitlab-client.js';
 import { createLogger } from '../src/log.js';
 import { standardChain, fakeGraphqlClient, pipeline, job } from './fixtures/pipelines.js';
 
 const PUBLIC = new URL('../public/', import.meta.url).pathname;
 
-async function start({ watches = [], rest, restPage, raw, branches, heads, shaPipeline, clone, pipelines = standardChain(), rateLimit = {}, options = {} } = {}) {
+async function start({ watches = [], rest, restPage, raw, branches, heads, shaPipeline, clone, pipelines = standardChain(), rateLimit = {}, options = {}, gate = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'app-'));
   const watchesPath = join(dir, 'watches.json');
   if (raw !== undefined) await writeFile(watchesPath, raw);
@@ -24,6 +25,8 @@ async function start({ watches = [], rest, restPage, raw, branches, heads, shaPi
   const count = (fn) => async (...args) => {
     requests += 1;
     await new Promise((r) => setImmediate(r));
+    // gate: a test holds every GitLab answer until it opens the gate.
+    if (gate) await gate.promise;
     return fn(...args);
   };
   const client = {
@@ -34,10 +37,11 @@ async function start({ watches = [], rest, restPage, raw, branches, heads, shaPi
     stats: () => ({ requests, remaining: null, resetAt: null, ...rateLimit }),
   };
   const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath, clone: clone ?? { variable: null, branchFrom: [], jobPattern: /deploy/i } };
-  const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, ...options }));
+  const app = createApp({ config, client, publicDir: PUBLIC, ...options });
+  const server = http.createServer(app);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  return { base, watchesPath, close: () => new Promise((r) => server.close(r)) };
+  return { base, dir, watchesPath, app, close: () => { server.closeAllConnections(); return new Promise((r) => server.close(r)); } };
 }
 
 const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -1259,4 +1263,175 @@ test('GET /api/chains gives the GitLab URL for project links', async (t) => {
   const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }] });
   t.after(s.close);
   assert.equal((await getChains(s)).gitlabUrl, 'https://gitlab.com');
+});
+
+// ---------- startup snapshot ----------
+
+const newGate = () => {
+  const gate = {};
+  gate.promise = new Promise((r) => { gate.open = r; });
+  return gate;
+};
+
+// Runs one refresh in an app that writes its snapshot, and returns that snapshot as read at start.
+async function snapshotOf({ watches = [twoWatches[1]], clock } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'snap-'));
+  const snapshotPath = join(dir, 'snapshot.json');
+  const expose = {};
+  const s = await start({
+    watches, rest: () => [{ iid: 4812 }],
+    options: { cacheMs: 0, snapshotPath, expose, ...(clock ? { now: () => clock.t } : {}) },
+  });
+  await getChains(s);
+  await expose.app.snapshotWritten();
+  await s.close();
+  const read = await readSnapshot(snapshotPath, { gitlabUrl: 'https://gitlab.com' });
+  return read.snapshot;
+}
+
+test('a snapshot answers the first request at once with snapshotAt', { timeout: 3000 }, async (t) => {
+  const snapshot = await snapshotOf();
+  const gate = newGate();
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], gate, options: { snapshot } });
+  t.after(async () => { gate.open(); await s.close(); });
+  const body = await getChains(s);
+  assert.equal(body.snapshotAt, snapshot.savedAt);
+  assert.equal(body.stats.gitlabRequests, 0);
+  assert.equal(body.gitlabUrl, 'https://gitlab.com');
+  assert.equal(body.entries[0].chain.project, 'group/backend');
+});
+
+test('wait=1 waits for the running refresh and gets no snapshotAt', { timeout: 3000 }, async (t) => {
+  const snapshot = await snapshotOf();
+  const gate = newGate();
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], gate, options: { snapshot } });
+  t.after(s.close);
+  await getChains(s);
+  const waiting = fetch(`${s.base}/api/chains?wait=1`).then((r) => r.json());
+  gate.open();
+  const body = await waiting;
+  assert.equal(body.snapshotAt, undefined);
+  assert.ok(body.stats.gitlabRequests > 0);
+});
+
+test('fresh=1 before the first refresh never gets the snapshot', { timeout: 3000 }, async (t) => {
+  const snapshot = await snapshotOf();
+  const gate = newGate();
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], gate, options: { snapshot } });
+  t.after(s.close);
+  const waiting = fetch(`${s.base}/api/chains?fresh=1`).then((r) => r.json());
+  gate.open();
+  assert.equal((await waiting).snapshotAt, undefined);
+});
+
+test('after the first refresh a request gets fresh data, and a snapshot lane gone from watches.json is gone', { timeout: 3000 }, async (t) => {
+  const snapshot = await snapshotOf({ watches: twoWatches });
+  assert.equal(snapshot.result.entries.length, 2);
+  const expose = {};
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], options: { snapshot, expose, cacheMs: 0 } });
+  t.after(s.close);
+  assert.equal((await getChains(s)).entries.length, 2);
+  const body = await (await fetch(`${s.base}/api/chains?wait=1`)).json();
+  assert.equal(body.snapshotAt, undefined);
+  assert.deepEqual(body.entries.map((e) => e.watch.id), ['ok']);
+  const next = await getChains(s);
+  assert.equal(next.snapshotAt, undefined);
+  assert.deepEqual(expose.app.laneStateSize(), { lastGood: 1, checks: 1 });
+});
+
+test('a finished chain from the snapshot costs only the lookup on the first refresh', { timeout: 3000 }, async (t) => {
+  const clock = { t: Date.parse('2026-12-11T12:00:00Z') };
+  const snapshot = await snapshotOf({ clock });
+  clock.t += 60_000;
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], options: { snapshot, cacheMs: 0, now: () => clock.t } });
+  t.after(s.close);
+  const body = await (await fetch(`${s.base}/api/chains?wait=1`)).json();
+  assert.equal(body.stats.gitlabRequests, 1);
+  assert.equal(body.entries[0].chain.project, 'group/backend');
+});
+
+test('an older refresh does not write the snapshot', { timeout: 3000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'snap-'));
+  const expose = {};
+  const gate = newGate();
+  const s = await start({
+    watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], gate,
+    options: { cacheMs: 0, snapshotPath: join(dir, 'snapshot.json'), expose },
+  });
+  t.after(s.close);
+  const first = fetch(`${s.base}/api/chains?fresh=1`).then((r) => r.json());
+  const second = fetch(`${s.base}/api/chains?fresh=1`).then((r) => r.json());
+  await new Promise((r) => setTimeout(r, 20));
+  gate.open();
+  await Promise.all([first, second]);
+  await expose.app.snapshotWritten();
+  assert.equal(expose.app.snapshotWrites(), 1);
+});
+
+test('a snapshot write error still answers 200 and logs a warning', { timeout: 3000 }, async (t) => {
+  const lines = [];
+  const log = createLogger({ level: 'debug', write: (l) => lines.push(l) });
+  const expose = {};
+  const s = await start({
+    watches: [twoWatches[1]], rest: () => [{ iid: 4812 }],
+    options: { snapshotPath: '/nonexistent-dir/snapshot.json', log, expose },
+  });
+  t.after(s.close);
+  assert.equal((await fetch(`${s.base}/api/chains`)).status, 200);
+  await expose.app.snapshotWritten();
+  assert.ok(lines.some((l) => /WARN +snapshot write failed/.test(l)), lines.join('\n'));
+});
+
+test('warm() starts a refresh without a page request, and a later request gets its result', { timeout: 3000 }, async (t) => {
+  const lines = [];
+  const log = createLogger({ level: 'info', write: (l) => lines.push(l) });
+  const s = await start({ watches: [twoWatches[1]], rest: () => [{ iid: 4812 }], options: { log } });
+  t.after(s.close);
+  s.app.warm();
+  for (let i = 0; i < 100 && !lines.some((l) => /INFO +refresh /.test(l)); i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lines.filter((l) => /INFO +refresh /.test(l)).length, 1);
+  await getChains(s);
+  assert.equal(lines.filter((l) => /INFO +refresh /.test(l)).length, 1);
+});
+
+test('after a restart, rebuilt deploy lanes keep the resolved uses of the snapshot while reads wait', { timeout: 5000 }, async (t) => {
+  const projects = Array.from({ length: 30 }, (_, i) => `t${i}/app`);
+  const clock = { t: Date.parse('2026-12-11T12:00:00Z') };
+  const dir = await mkdtemp(join(tmpdir(), 'snap-'));
+  const snapshotPath = join(dir, 'snapshot.json');
+  const setup = (options) => start({
+    watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects), clone: CLONE,
+    heads: () => 'c0ffee00c0ffee00', options: { cacheMs: 0, now: () => clock.t, ...options },
+  });
+  const expose = {};
+  const a = await setup({ snapshotPath, expose });
+  await getChains(a);
+  await getChains(a);
+  await expose.app.snapshotWritten();
+  await a.close();
+  const { snapshot } = await readSnapshot(snapshotPath, { gitlabUrl: 'https://gitlab.com' });
+  assert.ok(snapshot.result.entries.every((e) => e.chain.uses[0].problem === null));
+  // Past FINISHED_RECHECK_MS every chain is rebuilt with new nodes.
+  clock.t += 6 * 60_000;
+  const b = await setup({ snapshot });
+  t.after(b.close);
+  const body = await (await fetch(`${b.base}/api/chains?wait=1`)).json();
+  const problems = body.entries.map((e) => e.chain.uses?.[0]?.problem);
+  assert.deepEqual(problems.filter((p) => p !== null), []);
+});
+
+test('a refresh that changes nothing does not write the snapshot again', { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'snap-'));
+  const expose = {};
+  const clock = { t: Date.parse('2026-12-11T12:00:00Z') };
+  const s = await start({
+    watches: [twoWatches[1]], rest: () => [{ iid: 4812 }],
+    options: { cacheMs: 0, snapshotPath: join(dir, 'snapshot.json'), expose, now: () => clock.t },
+  });
+  t.after(s.close);
+  await getChains(s);
+  clock.t += 1000;
+  await getChains(s);
+  await expose.app.snapshotWritten();
+  assert.equal(expose.app.snapshotWrites(), 1);
 });

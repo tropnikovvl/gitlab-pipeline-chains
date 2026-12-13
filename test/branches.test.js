@@ -139,3 +139,15 @@ test('a 429 on the branch query keeps the last list and still reports Retry-Afte
   assert.equal(lanes.length, 3);
   assert.equal(branchSets[0].retryAfterSec, 30);
 });
+
+test('a loaded branch list is used with preferLast and when a read fails', async () => {
+  const value = { defaultBranch: 'main', branches: [{ name: 'main', iid: '5', status: 'SUCCESS', updatedAt: 'x' }] };
+  const a = createBranchResolver({ client: branchClient({}), now: () => NOW });
+  a.load([['g/app#3', value]]);
+  const kept = await a.read([{ key: 'k', project: 'g/app', days: 3 }], { preferLast: true });
+  assert.deepEqual(kept.get('k'), { defaultBranch: 'main', branches: [{ name: 'main' }] });
+  const b = createBranchResolver({ client: branchClient({ 'g/app': new GitlabError('boom', 500) }), now: () => NOW });
+  b.load(a.dump());
+  const fallback = await b.read([{ key: 'k', project: 'g/app', days: 3 }]);
+  assert.deepEqual(fallback.get('k'), { defaultBranch: 'main', branches: [{ name: 'main' }] });
+});

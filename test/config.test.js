@@ -5,7 +5,7 @@ import { loadConfig } from '../src/config.js';
 test('defaults', () => {
   const { clone, ...rest } = loadConfig({ GITLAB_TOKEN: 't' });
   assert.deepEqual(rest,
-    { token: 't', gitlabUrl: 'https://gitlab.com', port: 3000, watchesPath: 'watches.json', cacheSec: 20, logLevel: 'info' });
+    { token: 't', gitlabUrl: 'https://gitlab.com', port: 3000, watchesPath: 'watches.json', snapshotPath: 'snapshot.json', cacheSec: 20, logLevel: 'info' });
   assert.deepEqual(clone.branchFrom, ['CI_COMMIT_TAG', 'RELEASE_REVISION']);
   // Any job name with the word deploy, in any case.
   for (const name of ['deploy', 'Deploy-prod', 'k8s:deploy', 'pre-deploy']) assert.ok(clone.jobPattern.test(name), name);
@@ -48,4 +48,9 @@ test('LOG_LEVEL picks the level, another value throws', () => {
   assert.equal(loadConfig({ GITLAB_TOKEN: 't', LOG_LEVEL: 'debug' }).logLevel, 'debug');
   assert.equal(loadConfig({ GITLAB_TOKEN: 't', LOG_LEVEL: '' }).logLevel, 'info');
   assert.throws(() => loadConfig({ GITLAB_TOKEN: 't', LOG_LEVEL: 'trace' }), /LOG_LEVEL must be one of error, warn, info, debug/);
+});
+
+test('SNAPSHOT_PATH sets snapshotPath, default snapshot.json', () => {
+  assert.equal(loadConfig({ GITLAB_TOKEN: 't' }).snapshotPath, 'snapshot.json');
+  assert.equal(loadConfig({ GITLAB_TOKEN: 't', SNAPSHOT_PATH: '/tmp/s.json' }).snapshotPath, '/tmp/s.json');
 });

@@ -6,6 +6,7 @@ import { createApp } from './src/app.js';
 import { createLogger } from './src/log.js';
 import { checkAccess } from './src/startup-check.js';
 import { readWatches } from './src/watches.js';
+import { readSnapshot } from './src/snapshot.js';
 
 try {
   process.loadEnvFile();
@@ -45,9 +46,15 @@ if (fatal) {
   process.exit(1);
 }
 
+// The state of the last run: the first page gets it at once. A bad file only gives a warning.
+const read = await readSnapshot(config.snapshotPath, { gitlabUrl: config.gitlabUrl });
+if (read.ignored) log.warn('snapshot ignored', { reason: read.ignored, path: config.snapshotPath });
+
 const app = createApp({
   config,
   client,
+  snapshot: read.snapshot ?? null,
+  snapshotPath: config.snapshotPath,
   publicDir: fileURLToPath(new URL('./public/', import.meta.url)),
   cacheMs: config.cacheSec * 1000,
   log,
@@ -65,10 +72,13 @@ server.listen(config.port, '127.0.0.1', () => {
     node: process.version,
     pid: process.pid,
     watches: config.watchesPath,
+    snapshot: config.snapshotPath,
     cacheSec: config.cacheSec,
     clone: config.clone.variable ?? 'off',
     logLevel: config.logLevel,
   });
+  // The first refresh starts now, so a page opened later finds fresh data sooner.
+  app.warm();
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

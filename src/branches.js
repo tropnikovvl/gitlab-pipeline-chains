@@ -22,6 +22,14 @@ export function createBranchResolver({ client, now = Date.now }) {
   const cacheKey = (item) => `${item.project}#${item.days}`;
   const withoutStarts = (v) => ({ defaultBranch: v.defaultBranch, branches: v.branches.map(({ name }) => ({ name })) });
   return {
+    // [[project#days, { defaultBranch, branches }]] for the snapshot.
+    dump() {
+      return [...last];
+    },
+    // Loaded lists are fallbacks and serve preferLast, like lists read in this run.
+    load(list) {
+      for (const [key, value] of list) last.set(key, value);
+    },
     // items: [{ key, project, days }] -> Map<key, { defaultBranch, branches } | { error }>
     async read(items, { preferLast = false } = {}) {
       const out = new Map();

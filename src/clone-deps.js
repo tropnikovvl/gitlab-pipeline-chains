@@ -85,6 +85,10 @@ const EARLY_READ_MS = NEAR_PUSH_MS + 30_000;
 
 const KEEP = Symbol('keep the last uses');
 
+// A dep that waits for the read budget. A node keeps its last resolved uses while it waits.
+const PENDING = new Set(['variable pending', 'commit pending']);
+const resolved = (uses) => (uses?.length && uses.every((d) => !d.problem) ? uses : null);
+
 // Finds which commit of a cloned repository a deploy pipeline used. The deploy job runs
 // `git clone -b <branch> <URL>` inside a container, so GitLab does not link the two pipelines.
 // The URL comes from a CI/CD variable, the branch from the tag or a pipeline variable. The commit
@@ -305,7 +309,9 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
     // offline: no GitLab call at all; nodes get what the caches know.
     // budget: the REST reads of this request, { left }; every call takes one. variableBudget: the
     // variable scope reads, passed to the resolver. Each request has its own budgets.
-    async attach(roots, { force = false, offline = false, budget = { left: CLONE_READS_PER_REFRESH }, variableBudget } = {}) {
+    // previous: Map<project#iid, uses> of the last refresh. A pending dep keeps the resolved uses
+    // of its node, or of the same pipeline there (after a restart, from the startup snapshot).
+    async attach(roots, { force = false, offline = false, budget = { left: CLONE_READS_PER_REFRESH }, variableBudget, previous = null } = {}) {
       const nodes = pipelineNodes(Array.isArray(roots) ? roots : [roots]);
       const ctx = offline ? { budget: { left: 0 }, variableBudget: { left: 0 } } : { budget, variableBudget };
       let thrown = null;
@@ -313,6 +319,14 @@ export function createCloneDeps({ client, variables, clone, gitlabUrl, now = Dat
         thrown ??= e;
         return KEEP;
       })));
+      // A dep that waits for the read budget takes the resolved one of its node, or of the same
+      // pipeline in the last refresh. It still goes through the head and commit pipeline checks,
+      // which cost no REST read, so ⚠ and the pipeline status stay current.
+      nodes.forEach((n, i) => {
+        if (!PENDING.has(deps[i]?.problem)) return;
+        const last = resolved(n.uses) ?? resolved(previous?.get(`${n.project}#${n.iid}`));
+        if (last) deps[i] = { ...last[0], checkError: null };
+      });
       try {
         await finish(deps, force, offline);
       } catch (e) {

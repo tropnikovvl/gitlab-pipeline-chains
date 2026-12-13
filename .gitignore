@@ -162,4 +162,5 @@ docs/superpowers/
 
 # app
 watches.json
+snapshot.json
 !.env.example

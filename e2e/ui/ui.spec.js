@@ -5,6 +5,7 @@ import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { launchBrowser, findChrome } from './browser.js';
 import { startFixtureServer, CONF_CLONED } from './fixture-server.js';
+import { readSnapshot } from '../../src/snapshot.js';
 
 const skip = findChrome() ? false : 'Chrome not found; set CHROME_PATH';
 
@@ -577,5 +578,58 @@ test('a reload in the same tab keeps the search, a new tab starts without it', {
     assert.equal(await other.eval(() => document.getElementById('search').value), '');
   } finally {
     await other.ws.close();
+  }
+});
+
+test('a snapshot draws at once, and the header says so until fresh data replaces it', { skip }, async () => {
+  // The server of beforeEach wrote its snapshot after the first refresh.
+  await server.snapshotWritten();
+  const { snapshot } = await readSnapshot(server.snapshotPath, { gitlabUrl: 'https://gitlab.com' });
+  let release;
+  const hold = new Promise((r) => { release = r; });
+  const second = await startFixtureServer({ snapshot, hold });
+  try {
+    await page.goto(second.url);
+    const text = await page.waitFor(() => {
+      const t = document.getElementById('updated').textContent;
+      return document.querySelector('.lane') && t.startsWith('data from') && t;
+    });
+    assert.match(text, /^data from \d\d:\d\d · updating…$/);
+    assert.equal(await page.eval(() => document.querySelector('.snapshot-banner, #snapshot-banner')), null);
+    assert.equal(await page.eval(() => document.getElementById('refresh-all').disabled), true);
+    release();
+    const after = await page.waitFor(() => {
+      const t = document.getElementById('updated').textContent;
+      return t.startsWith('updated') && !document.getElementById('refresh-all').disabled && t;
+    });
+    assert.match(after, /^updated \d\d:\d\d:\d\d · \d+ requests$/);
+    assert.ok((await laneNames()).length > 0);
+  } finally {
+    release();
+    await second.close();
+  }
+});
+
+test('a rejected token after a snapshot answer leaves no snapshot text in the header', { skip }, async () => {
+  await server.snapshotWritten();
+  const { snapshot } = await readSnapshot(server.snapshotPath, { gitlabUrl: 'https://gitlab.com' });
+  let release;
+  const hold = new Promise((r) => { release = r; });
+  const second = await startFixtureServer({ snapshot, hold });
+  try {
+    await page.goto(second.url);
+    await page.waitFor(() => document.getElementById('updated').textContent.startsWith('data from'));
+    second.control.authFail = true;
+    release();
+    await page.waitFor(() => !document.getElementById('auth-banner').hidden);
+    const updated = await page.eval(() => {
+      const u = document.getElementById('updated');
+      return { text: u.textContent, title: u.title };
+    });
+    assert.match(updated.text, /^updated \d\d:\d\d:\d\d$/);
+    assert.equal(updated.title, '');
+  } finally {
+    release();
+    await second.close();
   }
 });

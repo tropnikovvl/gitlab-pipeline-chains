@@ -91,7 +91,8 @@ export const INITIAL_WATCHES = [
   { id: 'solo', project: 'solo/app', ref: { type: 'branch', name: 'main' } },
 ];
 
-export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
+// snapshot: a startup snapshot for the app. hold: a promise that every GitLab call waits for.
+export async function startFixtureServer({ watches = INITIAL_WATCHES, snapshot = null, hold = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'chains-ui-data-'));
   const watchesPath = join(dir, 'watches.json');
   await writeFile(watchesPath, JSON.stringify(watches));
@@ -118,6 +119,7 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
   const guard = async () => {
     requests += 1;
     await pause();
+    if (hold) await hold;
     if (control.authFail) throw new GitlabAuthError();
   };
 
@@ -183,7 +185,9 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
 
   const clone = { variable: 'ORIGIN_CLONE_URL', branchFrom: ['CI_COMMIT_TAG', 'RELEASE_REVISION'], jobPattern: /^deploy$/i };
   const config = { token: 't', gitlabUrl: 'https://gitlab.com', port: 0, watchesPath, clone };
-  const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, cacheMs: 0 }));
+  const snapshotPath = join(dir, 'snapshot.json');
+  const expose = {};
+  const server = http.createServer(createApp({ config, client, publicDir: PUBLIC, cacheMs: 0, snapshot, snapshotPath, expose }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://localhost:${server.address().port}/`;
 
@@ -191,10 +195,14 @@ export async function startFixtureServer({ watches = INITIAL_WATCHES } = {}) {
     url,
     control,
     readWatches: async () => JSON.parse(await readFile(watchesPath, 'utf8')),
+    snapshotPath,
+    snapshotWritten: () => expose.app.snapshotWritten(),
     async close() {
       server.closeAllConnections();
       await new Promise((r) => server.close(r));
-      await rm(dir, { recursive: true, force: true });
+      // A refresh that still runs can write its snapshot while the folder is removed: rm tries again.
+      await expose.app.snapshotWritten();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }

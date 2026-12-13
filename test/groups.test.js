@@ -161,3 +161,14 @@ test('a 429 on a list read keeps the last list and still reports Retry-After', a
   assert.equal(groups[0].retryAfterSec, 30);
   assert.equal(groups[0].error, null);
 });
+
+test('a loaded list older than the TTL is read again, and a failed read falls back to it', async () => {
+  const t = 1_000_000;
+  const loaded = [{ path: 'g/grp/old', defaultBranch: 'main' }];
+  const calls = { list: 0 };
+  const resolver = createGroupResolver({ client: groupClient(new GitlabError('boom', 500), calls), now: () => t });
+  resolver.load([['g/grp', { at: t - 10 * 60_000, projects: loaded }]]);
+  assert.deepEqual(await resolver.projects('g/grp'), loaded);
+  assert.equal(calls.list, 1);
+  assert.deepEqual(resolver.dump(), [['g/grp', { at: t - 10 * 60_000, projects: loaded }]]);
+});

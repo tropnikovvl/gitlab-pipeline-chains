@@ -55,6 +55,14 @@ export function createGroupResolver({ client, ttlMs = DEFAULT_TTL_MS, now = Date
     retryAfter(path) {
       return waits.get(path) ?? null;
     },
+    // [[path, { at, projects }]] for the snapshot.
+    dump() {
+      return [...cache].map(([path, { at, projects }]) => [path, { at, projects }]);
+    },
+    // A loaded list keeps its time: an old one is read again, and stays the fallback if that read fails.
+    load(list) {
+      for (const [path, { at, projects }] of list) cache.set(path, { at, projects });
+    },
     forget(path) {
       cache.delete(path);
     },

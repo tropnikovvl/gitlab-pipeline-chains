@@ -486,3 +486,38 @@ test('sweep drops the cache entries that were not used for 30 min', async () => 
   await deps.attach(deployNode());
   assert.equal(restTo(client, '/events').length, 2);
 });
+
+const resolvedDep = { project: 'top/conf', branch: 'v1', refType: 'branch', sha: 'aaaa0000', problem: null };
+
+test('a pending dep keeps the resolved uses the node already has', async () => {
+  const node = deployNode({ project: 'top/later' });
+  node.uses = [resolvedDep];
+  await make(fakeClient(), resolver({ 'top/later': { pending: true } })).deps.attach([node]);
+  assert.equal(node.uses[0].sha, 'aaaa0000');
+  assert.equal(node.uses[0].problem, null);
+});
+
+test('a pending dep takes the resolved uses of the same pipeline from the last refresh', async () => {
+  const node = deployNode({ project: 'top/later' });
+  const previous = new Map([[`top/later#${node.iid}`, [resolvedDep]]]);
+  await make(fakeClient(), resolver({ 'top/later': { pending: true } })).deps.attach([node], { previous });
+  assert.equal(node.uses[0].sha, 'aaaa0000');
+  assert.equal(node.uses[0].problem, null);
+});
+
+test('kept uses of a pending dep still get the head and commit pipeline checks', async () => {
+  const node = deployNode({ project: 'top/later' });
+  node.uses = [{ ...resolvedDep, changedAfter: false, pipeline: { iid: '1', status: 'running', webUrl: null } }];
+  const client = fakeClient({ heads: { 'top/conf#v1': 'bbbb0000' }, shaPipelines: { aaaa0000: { iid: 9, status: 'SUCCESS' } } });
+  await make(client, resolver({ 'top/later': { pending: true } })).deps.attach([node]);
+  assert.equal(node.uses[0].changedAfter, true);
+  assert.equal(node.uses[0].pipeline.status, 'success');
+  assert.equal(client.restCalls.length, 0);
+});
+
+test('a pending dep without resolved uses before still shows pending', async () => {
+  const node = deployNode({ project: 'top/later' });
+  node.uses = [{ ...resolvedDep, problem: 'variable pending' }];
+  await make(fakeClient(), resolver({ 'top/later': { pending: true } })).deps.attach([node]);
+  assert.equal(node.uses[0].problem, 'variable pending');
+});

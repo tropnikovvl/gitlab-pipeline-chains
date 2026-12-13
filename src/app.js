@@ -14,6 +14,7 @@ import { createPipelineCache } from './pipeline-cache.js';
 import { createGroupResolver, expandWatches, parseMemberId } from './groups.js';
 import { createBranchResolver, expandActiveBranches } from './branches.js';
 import { silentLogger } from './log.js';
+import { writeSnapshot, SNAPSHOT_VERSION } from './snapshot.js';
 
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -89,7 +90,9 @@ async function countRequests(fn) {
   return [result, scope.requests];
 }
 
-export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now, expose, log = silentLogger }) {
+// snapshot: the state of the last run from readSnapshot, or null. snapshotPath: where each newest
+// full refresh writes it, or null for no write.
+export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_000, groupTtlMs, now = Date.now, expose, log = silentLogger, snapshot = null, snapshotPath = null }) {
   const { watchesPath, gitlabUrl } = config;
   const client = countingClient(rawClient);
   const groupResolver = createGroupResolver({ client, ttlMs: groupTtlMs, now });
@@ -290,6 +293,51 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
 
   const invalidate = () => { cached = null; };
 
+  // The snapshot of the last run fills the state, so the first refresh reuses finished chains and
+  // pipelines, and answers the page until the first full refresh ends.
+  let snapshotAnswer = null;
+  if (snapshot) {
+    pipelineCache.load(snapshot.pipelines ?? []);
+    groupResolver.load(snapshot.groupLists ?? []);
+    branchResolver.load(snapshot.branchLists ?? []);
+    for (const entry of snapshot.result.entries) {
+      if (entry.chain && !entry.error) lastGood.set(entry.watch.id, { ...entry, stale: false });
+    }
+    for (const [id, check] of snapshot.checks ?? []) checks.set(id, check);
+    snapshotAnswer = {
+      ...snapshot.result, gitlabUrl, rateLimitedUntil: null, snapshotAt: snapshot.savedAt, stats: { gitlabRequests: 0 },
+    };
+    log.info('snapshot loaded', { lanes: snapshot.result.entries.length, ageSec: Math.round((now() - snapshot.savedAt) / 1000) });
+  }
+
+  // Snapshot writes run one after another, so the last one written has the newest data.
+  let snapshotWrite = Promise.resolve();
+  let snapshotWrites = 0;
+  // The state text of the last write, without savedAt: an unchanged state is not written again,
+  // so a tab left open does not rewrite megabytes every CACHE_SEC.
+  let lastSaved = null;
+  function saveSnapshot(result) {
+    if (!snapshotPath) return;
+    const state = {
+      result: { entries: result.entries, groups: result.groups, branchSets: result.branchSets },
+      checks: [...checks], pipelines: pipelineCache.dump(), groupLists: groupResolver.dump(), branchLists: branchResolver.dump(),
+    };
+    const text = JSON.stringify(state);
+    if (text === lastSaved) return;
+    lastSaved = text;
+    const data = { version: SNAPSHOT_VERSION, savedAt: now(), gitlabUrl, ...state };
+    snapshotWrite = snapshotWrite.then(async () => {
+      try {
+        await writeSnapshot(snapshotPath, data);
+        snapshotWrites += 1;
+      } catch (e) {
+        // The next refresh tries again, also with the same state.
+        if (lastSaved === text) lastSaved = null;
+        log.warn('snapshot write failed', { err: e, path: snapshotPath });
+      }
+    });
+  }
+
   // Log state: lines come when a state changes, not on every refresh.
   // laneErrors: lane id -> the error text last written for it.
   const laneErrors = new Map();
@@ -405,7 +453,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
     const entries = await Promise.all(lanes.map((w) => chainFor(w, starts.get(w.id), shared, options)));
     if (timing) timing.chains = performance.now() - t;
     t = performance.now();
-    await attachDeps(entries, options.force, shared, options.budgets);
+    await attachDeps(entries, options.force, shared, options.budgets, options.previous);
     if (timing) timing.deps = performance.now() - t;
     return entries;
   }
@@ -422,7 +470,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   // that was rebuilt in this refresh still shows them. An error never fails a lane; a 429 starts the pause.
   // budgets: the read budgets of this request, so a lane refresh and a full refresh that run at
   // the same time do not change each other's.
-  async function attachDeps(entries, force, source, budgets = newBudgets(LANE_VARIABLE_READS)) {
+  // previous: the uses of the last chains by project#iid; a dep that waits for the read budget keeps them.
+  async function attachDeps(entries, force, source, budgets = newBudgets(LANE_VARIABLE_READS), previous = null) {
     if (!cloneDeps) return;
     const offline = now() < blockedUntil || savingRequests();
     const roots = entries.filter((e) => e.chain && !e.stale).map((e) => e.chain);
@@ -431,7 +480,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       if (e instanceof GitlabError && e.status === 429) pauseUntil(now() + (e.retryAfterSec ?? 60) * 1000, e.retryAfterSec ?? 60);
     };
     try {
-      await cloneDeps.attach(roots, { force, offline, budget: budgets.reads, variableBudget: budgets.variables });
+      await cloneDeps.attach(roots, { force, offline, budget: budgets.reads, variableBudget: budgets.variables, previous });
     } catch (e) {
       pause(e);
     }
@@ -477,6 +526,19 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       clones.sort((a, b) => a.useIndex - b.useIndex);
       setCloneChildren(node, clones);
     }));
+  }
+
+  // project#iid -> uses of the pipeline nodes in the last chains of these lane ids (from the
+  // startup snapshot after a restart), read before the refresh replaces them.
+  function previousUses(ids) {
+    const out = new Map();
+    const walk = (n) => {
+      if (!n || n.viaClone) return;
+      if (n.kind === 'pipeline' && n.uses) out.set(`${n.project}#${n.iid}`, n.uses);
+      n.children?.forEach(walk);
+    };
+    for (const id of ids) walk(lastGood.get(id)?.chain);
+    return out;
   }
 
   // Read budgets of one request: variable scopes and REST calls of the deps stage.
@@ -534,7 +596,9 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
         else log.info('saving requests over', { remaining: remaining ?? undefined });
       }
       const waits = (w) => nowSaving && checks.get(w.id)?.finished && lastGood.has(w.id);
-      const built = await buildEntries(list.filter((w) => !waits(w)), newSource(force), { force, gen, budgets }, timing);
+      const toBuild = list.filter((w) => !waits(w));
+      const previous = cloneDeps ? previousUses(toBuild.map((w) => w.id)) : null;
+      const built = await buildEntries(toBuild, newSource(force), { force, gen, budgets, previous }, timing);
       const byId = new Map(built.map((e) => [e.watch.id, e]));
       entries = list.map((w) => byId.get(w.id) ?? fromLastGood(w));
       pipelineCache.sweep();
@@ -548,12 +612,18 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       const ids = new Set(list.map((w) => w.id));
       for (const map of [lastGood, checks, laneErrors]) for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
     }
-    // An older refresh that ends after a newer one has older lane state: it writes no lane lines.
-    if (gen === generation) logLaneErrors(entries);
-    return { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+    // An older refresh that ends after a newer one has older lane state: it writes no lane lines
+    // and no snapshot.
+    const result = { entries, groups, branchSets, rateLimitedUntil: now() < blockedUntil ? blockedUntil : null };
+    if (gen === generation) {
+      logLaneErrors(entries);
+      saveSnapshot(result);
+    }
+    return result;
   }
 
-  async function chains(res, fresh) {
+  // Starts a full refresh unless the cached one is still good. Returns the cache entry.
+  function startRefresh(fresh = false) {
     // A fresh refresh also reads the project lists of groups and the latest tag names again.
     // Active branches are read on every refresh.
     if (fresh) {
@@ -566,8 +636,17 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       const entry = { at: null, promise };
       cached = entry;
       promise.then(() => { entry.at = now(); }, () => { if (cached === entry) cached = null; });
+      // The first refresh that ends, also with an error, ends the snapshot answers.
+      promise.finally(() => { snapshotAnswer = null; }).catch(() => {});
     }
-    sendJson(res, 200, await cached.promise);
+    return cached;
+  }
+
+  // wait: the page asks again after a snapshot answer and waits for the running refresh.
+  async function chains(res, fresh, wait) {
+    const entry = startRefresh(fresh);
+    if (snapshotAnswer && !fresh && !wait) return sendJson(res, 200, snapshotAnswer);
+    sendJson(res, 200, await entry.promise);
   }
 
   // Rebuilds one watch now, past the cache, and puts the result into the cached list.
@@ -579,7 +658,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       if (watch.ref?.type === 'active-branches') throw new HttpError(404, 'Not a lane');
       if (now() < blockedUntil) return fromLastGood(watch, RATE_LIMIT_MESSAGE);
       // The ↻ of a lane reads the variable of its own deploy nodes even after a full refresh spent the budget.
-      return (await buildEntries([watch], newSource(true), { force: true, budgets: newBudgets(LANE_VARIABLE_READS) }))[0];
+      const previous = cloneDeps ? previousUses([watch.id]) : null;
+      return (await buildEntries([watch], newSource(true), { force: true, budgets: newBudgets(LANE_VARIABLE_READS), previous }))[0];
     });
     logLaneErrors([entry]);
     log.info('lane refresh', { lane: id, requests, ms: Math.round(performance.now() - t), error: entry.error ?? undefined });
@@ -615,9 +695,15 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   }
 
   // Tests read the size of the per-lane state through this hook.
-  if (expose) expose.app = { laneStateSize: () => ({ lastGood: lastGood.size, checks: checks.size }) };
+  if (expose) {
+    expose.app = {
+      laneStateSize: () => ({ lastGood: lastGood.size, checks: checks.size }),
+      snapshotWritten: () => snapshotWrite,
+      snapshotWrites: () => snapshotWrites,
+    };
+  }
 
-  return async (req, res) => {
+  const handler = async (req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://localhost');
     const t = performance.now();
     try {
@@ -632,7 +718,7 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       if (show && req.method === 'POST') return await exclusive(() => showHidden(res, decodeURIComponent(show[1])));
       const refs = pathname.match(/^\/api\/watches\/([^/]+)\/refs$/);
       if (refs && req.method === 'GET') return await listRefs(res, decodeURIComponent(refs[1]), searchParams.get('search'));
-      if (pathname === '/api/chains' && req.method === 'GET') return await chains(res, searchParams.get('fresh') === '1');
+      if (pathname === '/api/chains' && req.method === 'GET') return await chains(res, searchParams.get('fresh') === '1', searchParams.get('wait') === '1');
       const one = pathname.match(/^\/api\/chains\/([^/]+)\/refresh$/);
       if (one && req.method === 'POST') return await refreshOne(res, decodeURIComponent(one[1]));
       if (pathname.startsWith('/api/')) throw new HttpError(404, 'Not found');
@@ -657,4 +743,12 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
       log.debug('http', { method: req.method, path: pathname, status: res.statusCode, ms: Math.round(performance.now() - t) });
     }
   };
+
+  // Starts a full refresh without a page request, so the server has fresh data when a page opens.
+  // A failure only gives a log line: the next page request starts a new refresh.
+  handler.warm = () => {
+    startRefresh().promise.catch((e) => log.warn('startup refresh failed', { err: e }));
+  };
+
+  return handler;
 }

@@ -16,6 +16,14 @@ export function createPipelineCache({ now = Date.now, idleMs = PIPELINE_CACHE_ID
     set(key, { updatedAt, raw }) {
       entries.set(key, { updatedAt, raw, usedAt: now() });
     },
+    // [[key, { updatedAt, raw }]] for the snapshot.
+    dump() {
+      return [...entries].map(([key, { updatedAt, raw }]) => [key, { updatedAt, raw }]);
+    },
+    // Entries from a snapshot count as used now, so sweep() keeps them for idleMs.
+    load(list) {
+      for (const [key, { updatedAt, raw }] of list) entries.set(key, { updatedAt, raw, usedAt: now() });
+    },
     sweep() {
       for (const [key, hit] of entries) if (now() - hit.usedAt >= idleMs) entries.delete(key);
     },
