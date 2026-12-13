@@ -220,6 +220,11 @@ const STUB_TEXT = {
   duplicate: () => 'already drawn in this chain',
 };
 
+function stubTitle(node) {
+  const text = STUB_TEXT[node.reason]?.(node);
+  return text ? `${node.label}: ${text}` : node.label;
+}
+
 function renderStubNode(node) {
   return [
     el('span', { class: 'label' }, iconEl(node.status), ` ${node.label}`),
@@ -266,6 +271,7 @@ function renderGraph(root, watchId) {
     const isPipeline = b.node.kind === 'pipeline';
     inner.append(el('div', {
       class: isPipeline ? `node${b.node.viaClone ? ' clone-target' : ''}` : 'node stub',
+      title: isPipeline ? null : stubTitle(b.node),
       style: { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` },
     }, isPipeline ? renderPipelineNode(b.node, watchId) : renderStubNode(b.node)));
   }

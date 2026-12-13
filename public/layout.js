@@ -6,7 +6,8 @@ export const ROW_GAP = 16;
 export const HEADER_H = 44;
 export const STAGE_H = 14;
 export const JOB_H = 16;
-export const STUB_H = 44;
+// Border 2, padding 12, a label line of 16 and two text lines of 15.
+export const STUB_H = 60;
 // One line per cloned repository (`node.uses`), right under the node header.
 export const USES_H = 18;
 // Arrows point at the middle of the target node's header.

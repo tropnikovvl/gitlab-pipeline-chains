@@ -64,7 +64,12 @@ function pipelines() {
     simple('top/e2e/inner/web', 4, 'RUNNING', {}, { started: 1.5, finished: null }),
     withTimes(pipeline({
       project: 'top/refs/gateway', iid: 5, stages: ['build', 'deploy'],
-      jobs: [job('build', 'build', 'SUCCESS'), job('orders', 'deploy', 'SUCCESS', { bridge: true, downstream: link('top/refs/orders', 6) })],
+      // notify passed but has no downstream: a no-access stub with a long text.
+      jobs: [
+        job('build', 'build', 'SUCCESS'),
+        job('orders', 'deploy', 'SUCCESS', { bridge: true, downstream: link('top/refs/orders', 6) }),
+        job('notify', 'deploy', 'SUCCESS', { bridge: true }),
+      ],
     }), { started: 60, finished: 58 }),
     // The pipeline of the commit that top/app cloned: drawn as a clone child of top/app.
     // It ran on main for the same commit, so the node must show the cloned ref v2, not main.

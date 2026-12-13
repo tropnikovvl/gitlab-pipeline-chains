@@ -72,7 +72,9 @@ input, select {
 .node.clone-target .node-head .badge { position: absolute; top: 5px; right: 28px; font-size: 10px; padding: 0 4px; line-height: 14px; }
 .clone-label { position: absolute; font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 8px; background: #fff; border: 1px solid #8250df; color: #8250df; white-space: nowrap; pointer-events: none; }
 .node.stub { border-style: dashed; color: #656d76; padding: 6px 8px; }
-.node.stub .label { font-weight: 600; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node.stub .label { font-weight: 600; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 16px; }
+/* Two lines at most: STUB_H in layout.js fits them. The node tooltip has the whole text. */
+.node.stub .meta { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 15px; }
 
 .st-success { color: var(--ok); }
 .st-failed { color: var(--fail); }

@@ -4,6 +4,32 @@ A local web page that shows GitLab pipeline trigger chains across repositories, 
 For each watched branch or "latest tag", the page shows the latest pipeline, the pipelines it triggered, and the pipeline that triggered it.
 Each pipeline shows its jobs and their statuses. The page updates every 30 seconds. It only reads data.
 
+![A group of projects with passed, failed and running chains](docs/images/overview.png)
+
+## Screenshots
+
+The screenshots come from the UI test data, not from a real GitLab.
+
+A trigger job starts a pipeline in another project. The blue arrow goes from the trigger job to the pipeline that it started. A failed downstream pipeline makes the lane red.
+
+<img src="docs/images/trigger-failed.png" width="640" alt="A failed trigger chain">
+
+A dashed arrow goes to a pipeline that the page cannot draw. `deploy-prod` is a manual trigger job that did not run yet, so its pipeline does not exist. `notify` passed, but the token cannot see the project of its pipeline.
+
+<img src="docs/images/stubs.png" width="640" alt="Dashed arrows to a manual trigger and to a hidden pipeline">
+
+A deploy job clones another repository. The violet arrow goes to the pipeline of the cloned commit. The ⚠ badge says that the branch got newer commits after the deploy.
+
+<img src="docs/images/clone.png" width="640" alt="A deploy with a clone dependency">
+
+A running pipeline shows a half-filled circle. Its duration counts up every second.
+
+<img src="docs/images/running.png" width="640" alt="A running pipeline">
+
+A pipeline with a passed deploy and a waiting manual rollback has the GitLab status `manual`. The page shows it as passed. The rollback job says `blocks`: it is a manual job that blocks the pipeline.
+
+<img src="docs/images/manual.png" width="640" alt="A manual pipeline with a waiting rollback">
+
 ## Run
 
 1. Create a personal access token on gitlab.com with the scope `read_api`.

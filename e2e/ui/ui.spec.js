@@ -633,3 +633,13 @@ test('a rejected token after a snapshot answer leaves no snapshot text in the he
     await second.close();
   }
 });
+
+test('a stub node shows its whole text and names it in the tooltip', async () => {
+  const stub = await page.eval(new Function(`
+    const n = ${laneOf('gateway')}.querySelector('.node.stub');
+    return { title: n.title, overflow: n.scrollHeight - n.clientHeight, meta: n.querySelector('.meta').textContent };
+  `));
+  assert.equal(stub.meta, 'the token cannot see this project');
+  assert.equal(stub.overflow, 0);
+  assert.equal(stub.title, 'No access to the triggered pipeline: the token cannot see this project');
+});
