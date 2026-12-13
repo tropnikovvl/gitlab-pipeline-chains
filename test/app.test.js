@@ -894,6 +894,20 @@ test('a deploy lane gets uses on its node, and stats.ms has deps', async (t) => 
   assert.ok(Number.isInteger(body.stats.ms.deps));
 });
 
+test('without a clone job pattern clone dependencies are off', async (t) => {
+  const projects = ['top/app'];
+  const paths = [];
+  const s = await start({
+    watches: deployWatches(projects), pipelines: deployPipelines(projects), rest: deployRest(projects, paths),
+    clone: { ...CLONE, jobPattern: null },
+  });
+  t.after(s.close);
+  const body = await getChains(s);
+  assert.equal(body.entries[0].error ?? null, null);
+  assert.equal(body.entries[0].chain.uses, undefined);
+  assert.equal(paths.filter((p) => p.includes('/variables')).length, 0);
+});
+
 test('without CLONE_URL_VARIABLE no variable is read', async (t) => {
   const projects = ['top/app'];
   const paths = [];

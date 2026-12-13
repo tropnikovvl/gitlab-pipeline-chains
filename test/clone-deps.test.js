@@ -388,18 +388,6 @@ test('the clone job is the matching job that ran last, also after a manual one',
   assert.equal(restTo(client, '/events')[0].query.before, '2026-12-12');
 });
 
-test('without CLONE_JOB every pipeline of a project with the variable clones at the pipeline start', async () => {
-  // A push at 09:00 lands after the pipeline start (08:45) and before the deploy job start (10:00).
-  const client = fakeClient({ events: { 'top/conf': [push('2026-12-11T09:00:00Z', 'v1.4.0', 'late0000'), push('2026-12-11T08:30:00Z', 'v1.4.0', 'early000')] } });
-  const deps = createCloneDeps({ client, variables: resolver(), clone: { ...clone, jobPattern: null }, gitlabUrl: BASE, now: () => Date.parse('2026-12-11T12:00:00Z') });
-  const node = { ...deployNode({ jobName: 'compile-2' }), startedAt: '2026-12-11T08:45:00Z' };
-  const waiting = { ...deployNode({ id: 501, jobName: 'compile-2' }), startedAt: null };
-  await deps.attach([node, waiting]);
-  assert.equal(node.uses[0].sha, 'early000');
-  assert.equal(restTo(client, '/events')[0].query.before, '2026-12-12');
-  assert.equal(waiting.uses[0].problem, 'not cloned yet');
-});
-
 test('each REST call of a commit lookup counts, and a spent budget is not kept as a failure', async () => {
   const client = fakeClient({ commits: { 'top/conf#refs/heads/v1.4.0': [], 'top/conf#refs/tags/v1.4.0': [commit('tagged00')] } });
   const { deps } = make(client);

@@ -45,9 +45,7 @@ function pipelineNodes(roots) {
 
 // The matching job that started last: a manual job that never ran (deploy-review) does not hide
 // the one that cloned (deploy). Without a started one, the first match ("not cloned yet").
-// Without a pattern the whole pipeline stands for the clone job: it starts with the pipeline.
 function cloneJob(node, pattern) {
-  if (!pattern) return { startedAt: node.startedAt ?? null, status: node.startedAt ? 'running' : 'created' };
   const matches = (node.stages ?? []).flatMap((s) => s.jobs).filter((j) => !j.isTrigger && pattern.test(j.name));
   const started = matches.filter((j) => j.startedAt && !NOT_STARTED.has(j.status));
   if (!started.length) return matches[0] ?? null;

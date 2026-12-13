@@ -102,8 +102,8 @@ export function createApp({ config, client: rawClient, publicDir, cacheMs = 20_0
   const tagNames = createTagNames({ client, now });
   // Full pipelines by updatedAt, shared by all refreshes: an unchanged pipeline is not loaded again.
   const pipelineCache = createPipelineCache({ now });
-  // Clone dependencies are on only with CLONE_URL_VARIABLE set.
-  const variables = config.clone?.variable ? createVariableResolver({ client, now }) : null;
+  // Clone dependencies are on only with CLONE_URL_VARIABLE set and a clone job pattern.
+  const variables = config.clone?.variable && config.clone?.jobPattern ? createVariableResolver({ client, now }) : null;
   const cloneDeps = variables ? createCloneDeps({ client, variables, clone: config.clone, gitlabUrl, now }) : null;
 
   // Lanes from watches.json: groups expand to their projects, active-branches lanes to their branches.

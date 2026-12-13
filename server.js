@@ -74,7 +74,7 @@ server.listen(config.port, '127.0.0.1', () => {
     watches: config.watchesPath,
     snapshot: config.snapshotPath,
     cacheSec: config.cacheSec,
-    clone: config.clone.variable ?? 'off',
+    clone: config.clone.variable && config.clone.jobPattern ? config.clone.variable : 'off',
     logLevel: config.logLevel,
   });
   // The first refresh starts now, so a page opened later finds fresh data sooner.
