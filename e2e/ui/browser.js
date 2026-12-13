@@ -20,10 +20,20 @@ export function findChrome() {
   return CANDIDATES.find((p) => existsSync(p)) ?? null;
 }
 
+// On CI (CI set and not '', 'false' or '0') a missing Chrome is an error, else the UI tests skip.
+export function chromeSkipReason({ chrome, ci }) {
+  if (chrome) return false;
+  const reason = 'Chrome not found; set CHROME_PATH';
+  if (ci && ci !== 'false' && ci !== '0') throw new Error(reason);
+  return reason;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitForPort(profile) {
-  for (let i = 0; i < 100; i += 1) {
+// Waits for the DevTools port file. Stops early when Chrome exits.
+async function waitForPort(profile, proc, waitMs) {
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline && proc.exitCode === null && proc.signalCode === null) {
     try {
       const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
       if (port) return Number(port);
@@ -32,7 +42,7 @@ async function waitForPort(profile) {
     }
     await sleep(100);
   }
-  throw new Error('Chrome did not open its DevTools port');
+  return null;
 }
 
 class Page {
@@ -94,16 +104,24 @@ class Page {
   }
 }
 
-export async function launchBrowser() {
-  const chrome = findChrome();
+export async function launchBrowser({ chrome = findChrome(), portWaitMs = 10_000 } = {}) {
   if (!chrome) throw new Error('Chrome not found. Set CHROME_PATH.');
   const profile = await mkdtemp(join(tmpdir(), 'chains-ui-'));
   const proc = spawn(chrome, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--window-size=1400,1000',
     'about:blank',
-  ], { stdio: 'ignore' });
-  const port = await waitForPort(profile);
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  // The end of Chrome's stderr goes into the start error, for example a sandbox failure on CI.
+  let stderr = '';
+  proc.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000); });
+  const port = await waitForPort(profile, proc, portWaitMs);
+  if (port === null) {
+    proc.kill();
+    await new Promise((r) => (proc.exitCode !== null || proc.signalCode !== null ? r() : proc.once('exit', r)));
+    await rm(profile, { recursive: true, force: true });
+    throw new Error(`Chrome did not open its DevTools port${stderr.trim() ? `: ${stderr.trim()}` : ''}`);
+  }
 
   return {
     async newPage() {

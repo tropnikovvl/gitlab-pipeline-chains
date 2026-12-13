@@ -1,13 +1,14 @@
 // UI tests: the real page in headless Chrome against the real server with a fake GitLab.
 // Run with `npm run test:ui`. Needs Google Chrome or Chromium (CHROME_PATH to override).
+// On CI (`CI` set) a missing Chrome fails the run, else the tests skip.
 
 import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { launchBrowser, findChrome } from './browser.js';
+import { launchBrowser, findChrome, chromeSkipReason } from './browser.js';
 import { startFixtureServer, CONF_CLONED } from './fixture-server.js';
 import { readSnapshot } from '../../src/snapshot.js';
 
-const skip = findChrome() ? false : 'Chrome not found; set CHROME_PATH';
+const skip = chromeSkipReason({ chrome: findChrome(), ci: process.env.CI });
 
 let browser;
 let server;

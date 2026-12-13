@@ -67,7 +67,9 @@ With 22 lanes of the test suites, the first refresh costs 16 requests and the ne
 ## Tests
 
 - `npm test` runs the unit tests.
-- `npm run test:ui` opens the page in headless Chrome and drives it against the real server with a fake GitLab. It needs Google Chrome or Chromium. Set `CHROME_PATH` if Chrome is not in the usual place.
+- `npm run test:ui` opens the page in headless Chrome and drives it against the real server with a fake GitLab. It needs Google Chrome or Chromium. Set `CHROME_PATH` if Chrome is not in the usual place. With `CI` set, a missing Chrome fails the run.
 - `npm run test:ui:live` checks the page against the gitlab.com test suites in `e2e/gitlab`. It needs `GITLAB_TOKEN` in `.env` and the suites set up and run once. One run costs about 30 GitLab API requests. With `E2E_RUN_PIPELINES=1`, one test also starts the pipelines of `refs/service` on gitlab.com.
+
+GitHub Actions runs `npm test` and `npm run test:ui` on every pull request into `master`.
 
 The UI tests use no extra packages: they talk to Chrome over the DevTools protocol with the WebSocket client built into Node.
