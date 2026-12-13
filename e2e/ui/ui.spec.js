@@ -339,6 +339,33 @@ test('an active-branches project without branches draws in every sort mode', { s
   }
 });
 
+test('a manual pipeline with a passed deploy is green and its manual job says why', { skip }, async () => {
+  const other = await startFixtureServer({ watches: [{ id: 'rel', project: 'solo/release', ref: { type: 'branch', name: 'main' } }] });
+  try {
+    await page.goto(other.url);
+    await settled();
+    const view = await page.eval(() => {
+      const lane = document.querySelector('.lane');
+      const repo = lane.querySelector('.node .repo');
+      const rollback = [...lane.querySelectorAll('.job')].find((j) => j.textContent.includes('rollback'));
+      return {
+        name: lane.querySelector('.name').className,
+        icon: repo.querySelector('.icon').className,
+        repoTitle: repo.title,
+        wait: rollback.querySelector('.job-wait')?.textContent,
+        jobTitle: rollback.title,
+      };
+    });
+    assert.match(view.name, /st-success/);
+    assert.match(view.icon, /st-success/);
+    assert.match(view.repoTitle, /GitLab status: manual/);
+    assert.equal(view.wait, 'blocks');
+    assert.match(view.jobTitle, /not started: waits for a manual start and blocks the pipeline/);
+  } finally {
+    await other.close();
+  }
+});
+
 test('an error while drawing the page shows its message, not "no connection"', { skip }, async () => {
   await page.eval(() => {
     const real = window.fetch;

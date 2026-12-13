@@ -1,0 +1,23 @@
+# Pipeline result: manual. The build succeeds. The deploy waits for a click and blocks the pipeline, so verify does not start.
+stages: [build, deploy, verify]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+build:
+  extends: .base
+  stage: build
+  script: [echo "build $CI_PROJECT_NAME"]
+
+deploy:
+  extends: .base
+  stage: deploy
+  when: manual
+  allow_failure: false
+  script: [echo "deploy $CI_PROJECT_NAME"]
+
+verify:
+  extends: .base
+  stage: verify
+  script: [echo "verify $CI_PROJECT_NAME"]

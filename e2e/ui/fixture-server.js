@@ -33,6 +33,7 @@ const LATEST = {
   'top/refs/gateway': { main: 5 },
   'top/refs/orders': { main: 6 },
   'solo/app': { main: 10, develop: 11, v1: 12, v2: 13 },
+  'solo/release': { main: 20 },
 };
 
 // The commit of top/conf that top/app cloned, and the newer head of the branch v2.
@@ -77,6 +78,11 @@ function pipelines() {
     simple('solo/app', 11, 'SUCCESS', { ref: 'develop' }, { started: 15, finished: 14 }),
     simple('solo/app', 12, 'SUCCESS', { ref: 'v1' }, { started: 50, finished: 49 }),
     simple('solo/app', 13, 'SUCCESS', { ref: 'v2' }, { started: 40, finished: 39 }),
+    // A deploy that passed and a rollback that waits: GitLab gives the pipeline the status `manual`.
+    withTimes(pipeline({
+      project: 'solo/release', iid: 20, status: 'MANUAL', stages: ['deploy', 'rollback'],
+      jobs: [job('deploy', 'deploy', 'SUCCESS'), job('rollback', 'rollback', 'MANUAL', { allowFailure: false })],
+    }), { started: 12, finished: 11 }),
   ];
 }
 

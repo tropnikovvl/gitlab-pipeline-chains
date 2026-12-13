@@ -65,6 +65,7 @@ input, select {
 .stage { height: 14px; line-height: 14px; font-size: 10px; text-transform: uppercase; color: #8c959f; padding: 0 8px; }
 .job { display: flex; gap: 6px; height: 16px; line-height: 16px; font-size: 11px; padding: 0 8px 0 14px; white-space: nowrap; overflow: hidden; }
 .job .job-name { overflow: hidden; text-overflow: ellipsis; }
+.job .job-wait { flex: none; margin-left: 4px; color: var(--idle); font-size: 10px; }
 .job .job-time { margin-left: auto; color: #8c959f; font-variant-numeric: tabular-nums; }
 .job.trigger { font-weight: 600; background: var(--trigger-bg); }
 .node.clone-target { border-color: #8250df; }

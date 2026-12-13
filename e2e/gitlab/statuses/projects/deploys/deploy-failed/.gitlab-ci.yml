@@ -1,0 +1,19 @@
+# Pipeline result: failed. The deploy exits 1. The rollback is manual and blocking.
+stages: [deploy, rollback]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+deploy:
+  extends: .base
+  stage: deploy
+  script: [echo "deploy fails on purpose", exit 1]
+
+rollback:
+  extends: .base
+  stage: rollback
+  rules:
+    - if: $CI_PIPELINE_SOURCE
+      when: manual
+  script: [echo "rollback $CI_PROJECT_NAME"]

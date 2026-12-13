@@ -355,3 +355,103 @@ test('countMemberStatus: lanes shown in another lane do not count', async () => 
   assert.deepEqual(countMemberStatus([lane('a', 'failed'), lane('b', 'failed'), lane('c', 'success')], duplicates),
     { failed: 1, running: 0, canceled: 0, skipped: 0, success: 1, allPassed: false });
 });
+
+// ---------- manual pipelines ----------
+
+const wj = (name, status, extra = {}) => ({ name, status, allowFailure: null, scheduledAt: null, ...extra });
+const stagesOf = (...stages) => stages.map(([name, ...jobs]) => ({ name, jobs }));
+const rollbackWaiting = (iid = 1) => p(`g/rw${iid}`, iid, 'manual',
+  stagesOf(['deploy', wj('deploy', 'success')], ['rollback', wj('rollback', 'manual', { allowFailure: false })]));
+
+test('pipelineStatus: a manual pipeline with a successful job and no failed job is success', async () => {
+  const { pipelineStatus } = await import('../public/layout.js');
+  assert.equal(pipelineStatus(rollbackWaiting()), 'success');
+});
+
+test('pipelineStatus: a manual pipeline without a successful job stays manual', async () => {
+  const { pipelineStatus } = await import('../public/layout.js');
+  assert.equal(pipelineStatus(p('g/m', 1, 'manual', stagesOf(['build', wj('build', 'manual', { allowFailure: false })]))), 'manual');
+  assert.equal(pipelineStatus(p('g/m', 2, 'manual', [])), 'manual');
+});
+
+test('pipelineStatus: a failed job keeps manual unless allowFailure is true', async () => {
+  const { pipelineStatus } = await import('../public/layout.js');
+  const withLint = (allowFailure) => p('g/m', 1, 'manual', stagesOf(
+    ['test', wj('lint', 'failed', { allowFailure }), wj('unit', 'success')],
+    ['deploy', wj('deploy', 'manual', { allowFailure: false })]));
+  assert.equal(pipelineStatus(withLint(null)), 'manual');
+  assert.equal(pipelineStatus(withLint(false)), 'manual');
+  assert.equal(pipelineStatus(withLint(true)), 'success');
+});
+
+test('pipelineStatus: other statuses pass through', async () => {
+  const { pipelineStatus } = await import('../public/layout.js');
+  for (const status of ['failed', 'running', 'success', 'canceled']) {
+    assert.equal(pipelineStatus(p('g/x', 1, status, stagesOf(['deploy', wj('deploy', 'success')]))), status);
+  }
+});
+
+test('jobWaitLabel: manual jobs', async () => {
+  const { jobWaitLabel } = await import('../public/layout.js');
+  const node = rollbackWaiting();
+  assert.deepEqual(jobWaitLabel(node, 1, wj('rollback', 'manual', { allowFailure: false })),
+    { short: 'blocks', full: 'not started: waits for a manual start and blocks the pipeline' });
+  assert.deepEqual(jobWaitLabel(node, 1, wj('rollback', 'manual', { allowFailure: true })),
+    { short: 'optional', full: 'not started: optional, waits for a manual start' });
+  assert.deepEqual(jobWaitLabel(node, 1, wj('rollback', 'manual')),
+    { short: 'manual', full: 'not started: waits for a manual start' });
+});
+
+test('jobWaitLabel: a created job after blocking manual jobs', async () => {
+  const { jobWaitLabel } = await import('../public/layout.js');
+  const verify = wj('verify', 'created');
+  const node = p('g/dw', 1, 'manual', stagesOf(
+    ['build', wj('build', 'success')],
+    ['deploy', wj('deploy', 'manual', { allowFailure: false }), wj('approve', 'manual', { allowFailure: false }), wj('notes', 'manual', { allowFailure: true })],
+    ['verify', verify]));
+  assert.deepEqual(jobWaitLabel(node, 2, verify), { short: 'waits', full: 'not started: waits for deploy, approve' });
+});
+
+test('jobWaitLabel: a created job without a blocking manual job before it gets no label', async () => {
+  const { jobWaitLabel } = await import('../public/layout.js');
+  const verify = wj('verify', 'created');
+  const node = p('g/c', 1, 'running', stagesOf(['build', wj('build', 'running')], ['verify', verify]));
+  assert.equal(jobWaitLabel(node, 1, verify), null);
+});
+
+test('jobWaitLabel: a scheduled job', async () => {
+  const { jobWaitLabel } = await import('../public/layout.js');
+  const at = '2026-12-12T14:30:00Z';
+  const job = wj('deploy', 'scheduled', { scheduledAt: at });
+  assert.deepEqual(jobWaitLabel(p('g/s', 1, 'scheduled', stagesOf(['deploy', job])), 0, job), {
+    short: `at ${new Date(at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`,
+    full: `not started: starts at ${new Date(at).toLocaleString('en-GB')}`,
+  });
+});
+
+test('jobWaitLabel: success, failed and running jobs get no label', async () => {
+  const { jobWaitLabel } = await import('../public/layout.js');
+  const node = rollbackWaiting();
+  for (const status of ['success', 'failed', 'running', 'skipped']) assert.equal(jobWaitLabel(node, 0, wj('deploy', status)), null);
+});
+
+test('countMemberStatus: a manual lane with a passed deploy counts as passed', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const members = [{ chain: p('g/ok', 9, 'success', []), error: null }, { chain: rollbackWaiting(), error: null }];
+  assert.deepEqual(countMemberStatus(members), { failed: 0, running: 0, canceled: 0, skipped: 0, success: 2, allPassed: true });
+});
+
+test('countMemberStatus: a passed manual root with a failed child counts as failed', async () => {
+  const { countMemberStatus } = await import('../public/layout.js');
+  const root = rollbackWaiting();
+  root.children = [p('g/child', 5, 'failed', [])];
+  assert.deepEqual(countMemberStatus([{ chain: root, error: null }]), { failed: 1, running: 0, canceled: 0, skipped: 0, success: 0, allPassed: false });
+});
+
+test('depStatus: the icon of a clone line follows the drawn status of its clone node', async () => {
+  const { depStatus } = await import('../public/layout.js');
+  const dep = { pipeline: { iid: '1', status: 'manual' } };
+  assert.equal(depStatus(dep, rollbackWaiting()), 'success');
+  assert.equal(depStatus(dep, null), 'manual');
+  assert.equal(depStatus({ pipeline: null }, null), null);
+});

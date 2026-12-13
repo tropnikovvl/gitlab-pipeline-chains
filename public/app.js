@@ -1,6 +1,7 @@
 import {
   layoutChain, summarizeChain, countMemberStatus, memberStatusParts, pipelineNumber, findDuplicates, buildGroupTree, treeEntries,
   SORT_MODES, entrySortKey, groupSortKey, compareSortKeys, sortTree, formatDuration, elapsed, matchesSearch,
+  pipelineStatus, jobWaitLabel, depStatus,
 } from './layout.js';
 
 // Lane order: a view setting kept in localStorage.
@@ -142,11 +143,15 @@ function renderPipelineNode(node, watchId) {
   // A pipeline found through git clone shows what the clone took: the ref and the commit, which
   // can differ from the ref its own pipeline ran on (main for the same commit, for example).
   const c = node.cloned;
+  const status = pipelineStatus(node);
   const head = el('div', { class: 'node-head' },
     refreshButton(watchId, 'node-refresh', ''),
     // Nodes show the project name; the full path is in the tooltip.
-    el('a', { class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener', title: node.project },
-      iconEl(node.status), ` ${node.project.split('/').pop()}`),
+    el('a', {
+      class: 'repo', href: node.webUrl, target: '_blank', rel: 'noopener',
+      // A `manual` pipeline with passed jobs is drawn as passed; the tooltip keeps the GitLab status.
+      title: status === node.status ? node.project : `${node.project}\nGitLab status: ${node.status}`,
+    }, iconEl(status), ` ${node.project.split('/').pop()}`),
     c ? changedBadge(c) : null,
     // The commit SHA moved to the tooltip to make room for the duration.
     c
@@ -154,15 +159,21 @@ function renderPipelineNode(node, watchId) {
         `#${pipelineNumber(node)} · ${c.branch} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`)
       : el('span', { class: 'meta', title: `commit ${node.sha}` },
         `#${pipelineNumber(node)} · ${node.ref} · `, durationEl(node), ` · ${timeAgo(node.createdAt)}`));
-  const body = node.stages.flatMap((stage) => [
+  const body = node.stages.flatMap((stage, stageIndex) => [
     el('div', { class: 'stage' }, stage.name),
-    ...stage.jobs.map((job) => el(job.webUrl ? 'a' : 'span', {
-      class: `job${job.isTrigger ? ' trigger' : ''}`,
-      href: job.webUrl, target: '_blank', rel: 'noopener', title: `${job.name}: ${job.status}`,
-    }, el('span', { class: 'job-name' }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`),
-    job.isTrigger ? null : durationEl(job, 'job-time'))),
+    ...stage.jobs.map((job) => {
+      // A job that did not run says why: a short label in the line, the full text in the tooltip.
+      const wait = jobWaitLabel(node, stageIndex, job);
+      return el(job.webUrl ? 'a' : 'span', {
+        class: `job${job.isTrigger ? ' trigger' : ''}`,
+        href: job.webUrl, target: '_blank', rel: 'noopener',
+        title: wait ? `${job.name}: ${job.status}\n${wait.full}` : `${job.name}: ${job.status}`,
+      }, el('span', { class: 'job-name' }, iconEl(job.status), ` ${job.name}${job.isTrigger ? ' ⇢' : ''}`),
+      wait ? el('span', { class: 'job-wait' }, wait.short) : null,
+      job.isTrigger ? null : durationEl(job, 'job-time'));
+    }),
   ]);
-  return [head, ...(node.uses ?? []).map((dep, i) => renderUses(dep, node.children.some((ch) => ch.viaClone && ch.useIndex === i))), ...body];
+  return [head, ...(node.uses ?? []).map((dep, i) => renderUses(dep, node.children.find((ch) => ch.viaClone && ch.useIndex === i) ?? null)), ...body];
 }
 
 // A repository that the clone job of this pipeline cloned: `↳ conf · v2 @ c0ffee00`.
@@ -183,9 +194,10 @@ function cloneTitle(dep) {
     dep.changedAfter ? 'the branch has newer commits' : null].filter(Boolean).join('\n');
 }
 
-// withNode: the cloned pipeline is drawn as a node, which shows the ref, the commit and ⚠, so the
+// cloneNode: the cloned pipeline drawn as a node (or null), which shows the ref, the commit and ⚠, so the
 // line keeps only the repo where the arrow starts. Without a node the line shows all of it.
-function renderUses(dep, withNode = false) {
+function renderUses(dep, cloneNode = null) {
+  const withNode = Boolean(cloneNode);
   const repo = dep.project ? dep.project.split('/').pop() : null;
   if (dep.problem) {
     // The problem goes first: a narrow node cuts the end of the line.
@@ -195,7 +207,7 @@ function renderUses(dep, withNode = false) {
   const pipelineLine = dep.checkError ? null : (dep.pipeline ? `pipeline of the commit: ${dep.pipeline.status}` : 'the commit has no pipeline');
   const title = [cloneTitle(dep), pipelineLine].filter(Boolean).join('\n');
   return el(dep.commitUrl ? 'a' : 'span', { class: 'uses', href: dep.commitUrl, target: '_blank', rel: 'noopener', title },
-    dep.pipeline ? iconEl(dep.pipeline.status) : null,
+    dep.pipeline ? iconEl(depStatus(dep, cloneNode)) : null,
     el('span', { class: 'uses-text' }, withNode ? `↳ ${repo}` : `↳ ${repo} · ${dep.branch} @ ${dep.sha.slice(0, 8)}`),
     withNode ? null : changedBadge(dep));
 }
@@ -450,7 +462,7 @@ function renderLane(entry, alsoShown = []) {
   const top = chain ? firstPipeline(chain) : null;
   const summary = chain ? summarizeChain(chain) : null;
 
-  const status = top?.status ?? (error ? 'failed' : 'unknown');
+  const status = top ? pipelineStatus(top) : (error ? 'failed' : 'unknown');
   const sumText = summary
     ? [
       top && watch.ref.type === 'latest-tag' ? top.ref : null,

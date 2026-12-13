@@ -7,7 +7,7 @@ const MAX_DEPTH = 10;
 export const ACTIVE_STATUSES = new Set(['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'scheduled', 'canceling']);
 
 // Batch sizes, measured on gitlab.com on 2026-12-11 (complexity limit 250 with a token):
-// 25 probe aliases cost 28; 4 full pipelines with 100 jobs cost 227.
+// 25 probe aliases cost 28; 4 full pipelines with 100 jobs cost 247 (with allowFailure and scheduledAt).
 export const PROBE_BATCH = 25;
 export const DETAIL_BATCH = 4;
 
@@ -22,7 +22,7 @@ const pipelineFields = (jobsArgs) => `
       jobs(${jobsArgs}) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          name status webPath kind startedAt finishedAt duration
+          name status webPath kind startedAt finishedAt duration allowFailure scheduledAt
           detailedStatus { detailsPath }
           stage { name }
           downstreamPipeline { iid project { fullPath } }
@@ -76,6 +76,9 @@ export function normalizePipeline(raw, baseUrl) {
       startedAt: j.startedAt ?? null,
       finishedAt: j.finishedAt ?? null,
       duration: j.duration ?? null,
+      // The page derives the labels of jobs that did not run from these two fields.
+      allowFailure: j.allowFailure ?? null,
+      scheduledAt: j.scheduledAt ?? null,
     });
     if (isTrigger) {
       triggers.push({

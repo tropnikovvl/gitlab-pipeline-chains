@@ -1,0 +1,20 @@
+# Pipeline result: success. The rollback is manual with allow_failure: true, so it does not block the pipeline.
+stages: [deploy, rollback]
+
+.base:
+  image: alpine:3.20
+  tags: [saas-linux-small-amd64]
+
+deploy:
+  extends: .base
+  stage: deploy
+  script: [echo "deploy $CI_PROJECT_NAME"]
+
+rollback:
+  extends: .base
+  stage: rollback
+  rules:
+    - if: $CI_PIPELINE_SOURCE
+      when: manual
+      allow_failure: true
+  script: [echo "rollback $CI_PROJECT_NAME"]

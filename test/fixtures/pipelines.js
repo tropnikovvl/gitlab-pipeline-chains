@@ -1,10 +1,12 @@
 // GraphQL-shaped pipeline fixtures and a fake client that serves them.
 
-export function job(name, stage, status, { bridge = false, downstream = null, project = 'group/x', startedAt = null } = {}) {
+export function job(name, stage, status, { bridge = false, downstream = null, project = 'group/x', startedAt = null, allowFailure, scheduledAt } = {}) {
   return {
     name,
     status,
     startedAt,
+    ...(allowFailure === undefined ? {} : { allowFailure }),
+    ...(scheduledAt === undefined ? {} : { scheduledAt }),
     webPath: `/${project}/-/jobs/${name}`,
     kind: bridge ? 'BRIDGE' : 'BUILD',
     stage: { name: stage },

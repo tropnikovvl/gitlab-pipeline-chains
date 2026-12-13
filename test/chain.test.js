@@ -131,6 +131,20 @@ test('normalizePipeline keeps one job per name and stage (retried duplicates)', 
   assert.deepEqual(triggers[0].downstream, { project: 'g/b', iid: '9' });
 });
 
+test('normalizePipeline passes allowFailure and scheduledAt of each job', () => {
+  const raw = pipeline({ project: 'g/a', iid: 1, stages: ['deploy', 'rollback'], jobs: [
+    job('deploy', 'deploy', 'SUCCESS'),
+    job('rollback', 'rollback', 'SCHEDULED', { allowFailure: true, scheduledAt: '2026-12-12T14:30:00Z' }),
+  ] });
+  const { node } = normalizePipeline(raw, BASE);
+  const [deploy] = node.stages[0].jobs;
+  const [rollback] = node.stages[1].jobs;
+  assert.equal(rollback.allowFailure, true);
+  assert.equal(rollback.scheduledAt, '2026-12-12T14:30:00Z');
+  assert.equal(deploy.allowFailure, null);
+  assert.equal(deploy.scheduledAt, null);
+});
+
 test('bridge job with null webPath links to its downstream pipeline', async () => {
   const bridge = { ...job('trg', 's', 'SUCCESS', { bridge: true, downstream: link('g/b', 2) }) };
   const raw = pipeline({ project: 'g/a', iid: 1, stages: ['s'], jobs: [bridge] });

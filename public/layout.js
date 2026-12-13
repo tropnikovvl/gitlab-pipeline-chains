@@ -97,6 +97,49 @@ export function summarizeChain(root) {
   return { pipelines, failed, line };
 }
 
+// The status that the page draws for a pipeline. GitLab gives `manual` to a pipeline that waits for a
+// blocking manual job (a manual job inside `rules:` blocks by default), also after a good deploy.
+// Such a pipeline is drawn as passed when a job succeeded and no job failed. A failed job with
+// `allowFailure: true` does not count; an unknown `allowFailure` (null) does.
+export function pipelineStatus(node) {
+  if (node.status !== 'manual') return node.status;
+  const jobs = node.stages.flatMap((s) => s.jobs);
+  const failed = jobs.some((j) => j.status === 'failed' && j.allowFailure !== true);
+  return !failed && jobs.some((j) => j.status === 'success') ? 'success' : node.status;
+}
+
+// The status icon of a ↳ clone line. The commit's pipeline from the lookup has no jobs, so a drawn
+// clone node gives the status when there is one.
+export function depStatus(dep, cloneNode) {
+  if (cloneNode) return pipelineStatus(cloneNode);
+  return dep.pipeline?.status ?? null;
+}
+
+// The label of a job that did not run: { short, full } or null. `short` goes in the job line,
+// `full` in its tooltip. GitLab does not give the `rules: if:` condition, so the label names only
+// what the job waits for.
+export function jobWaitLabel(node, stageIndex, job) {
+  if (job.status === 'manual') {
+    if (job.allowFailure === false) return { short: 'blocks', full: 'not started: waits for a manual start and blocks the pipeline' };
+    if (job.allowFailure === true) return { short: 'optional', full: 'not started: optional, waits for a manual start' };
+    return { short: 'manual', full: 'not started: waits for a manual start' };
+  }
+  if (job.status === 'scheduled' && job.scheduledAt) {
+    const at = new Date(job.scheduledAt);
+    return {
+      short: `at ${at.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`,
+      full: `not started: starts at ${at.toLocaleString('en-GB')}`,
+    };
+  }
+  if (job.status === 'created') {
+    // Jobs of later stages stay `created` while a blocking manual job of an earlier stage waits.
+    const blocking = node.stages.slice(0, stageIndex).flatMap((s) => s.jobs)
+      .filter((j) => j.status === 'manual' && j.allowFailure === false);
+    if (blocking.length) return { short: 'waits', full: `not started: waits for ${blocking.map((j) => j.name).join(', ')}` };
+  }
+  return null;
+}
+
 function rootPipeline(node) {
   if (node.kind === 'pipeline') return node;
   for (const c of node.children) {
@@ -111,14 +154,17 @@ function rootPipeline(node) {
 // (pipelines of cloned repositories excluded). Otherwise the root pipeline gives the status.
 // Every active GitLab status counts as running. Lanes in `duplicates` (shown in another lane) are not drawn
 // and do not count.
+// A `manual` root with passed jobs counts as passed (pipelineStatus).
 // A lane without a pipeline (a project with no pipeline history) and a lane that waits for a manual job
-// do not count: "all passed" means that every other lane passed, and at least one did.
+// with nothing passed do not count: "all passed" means that every other lane passed, and at least one did.
 const RUNNING_STATUSES = new Set(['running', 'pending', 'created', 'waiting_for_resource', 'preparing', 'scheduled', 'canceling']);
 export function countMemberStatus(members, duplicates = new Map()) {
   const laneStatus = (e) => {
     if (e.error) return 'failed';
     if (!e.chain) return null;
-    return summarizeChain(e.chain).failed ? 'failed' : rootPipeline(e.chain)?.status;
+    if (summarizeChain(e.chain).failed) return 'failed';
+    const root = rootPipeline(e.chain);
+    return root ? pipelineStatus(root) : undefined;
   };
   const statuses = members
     .filter((e) => !duplicates.has(e.watch?.id))

@@ -1,5 +1,5 @@
 {
-  "description": "Pipeline statuses in subgroups, for the status summary in group and subgroup headers. Each subgroup has a project without pipelines (empty).",
+  "description": "Pipeline statuses in subgroups, for the status summary in group and subgroup headers. Each subgroup has a project without pipelines (empty). The deploys subgroup has deploy pipelines with a manual rollback.",
   "subgroup": "pipeline-chains-statuses",
   "projects": [
     "all-passed/success",
@@ -14,7 +14,11 @@
     "quiet/success",
     "quiet/manual",
     "quiet/skipped",
-    "quiet/empty"
+    "quiet/empty",
+    "deploys/rollback-waiting",
+    "deploys/deploy-waiting",
+    "deploys/rollback-optional",
+    "deploys/deploy-failed"
   ],
   "runs": [
     {
@@ -56,6 +60,22 @@
     },
     {
       "project": "quiet/skipped",
+      "ref": "main"
+    },
+    {
+      "project": "deploys/rollback-waiting",
+      "ref": "main"
+    },
+    {
+      "project": "deploys/deploy-waiting",
+      "ref": "main"
+    },
+    {
+      "project": "deploys/rollback-optional",
+      "ref": "main"
+    },
+    {
+      "project": "deploys/deploy-failed",
       "ref": "main"
     }
   ]
